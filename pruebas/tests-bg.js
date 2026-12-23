@@ -100,69 +100,122 @@ t("colapsa espacios y saltos", () => {
   eq(G.cleanTranscript("uno\n\n  dos   tres "), "uno dos tres", "no ha normalizado");
 });
 
-console.log("\nPROMPTS");
+console.log("\nPROMPTS (v2.11.0: voz corta, prudencia, contexto del hilo)");
 
-t("el mensaje de usuario ya no impone el limite de 4 lineas", () => {
-  const m = G.buildUserMessage("hola", "T", "D", "", "trans");
-  ok(!/M[aá]ximo 4 l[ií]neas/i.test(m), "sigue la orden contradictoria de la v1");
-  ok(/La longitud la marcan los ejemplos/.test(m), "falta la guia de longitud");
+const UM = (o) => G.buildUserMessage({ commentText: "mi comentario", hoy: "22 de diciembre de 2026", hayVideo: true, ...o });
+
+t("el mensaje de usuario lleva el comentario delimitado, la fecha de hoy y el autor", () => {
+  const m = UM({ autor: "@pepe", fechaComentario: "hace 2 días" });
+  ok(m.includes("<<<INICIO_COMENTARIO>>>\nmi comentario\n<<<FIN_COMENTARIO>>>"), "falta el comentario delimitado");
+  ok(m.includes("HOY ES: 22 de diciembre de 2026."), "falta la fecha de hoy");
+  ok(m.includes("AUTOR DEL COMENTARIO: @pepe · escrito hace 2 días"), "falta el autor o la fecha del comentario");
+  ok(/ABRE EL HILO/.test(m), "deberia decir que abre el hilo");
+});
+t("ya no lleva la transcripcion ni la plantilla de varios parrafos (van en el bloque del video)", () => {
+  const m = UM({});
+  ok(!/TRANSCRIPCIÓN DEL VÍDEO:\n/.test(m), "la transcripcion no va en el mensaje del usuario");
+  ok(!/ejemplos 9, 10, 12/.test(m) && !/La longitud la marcan los ejemplos/.test(m), "siguen las referencias a los ejemplos largos");
   ok(!/M[aá]ximo \d+ l[ií]neas/i.test(m), "queda un techo de lineas");
 });
-t("incluye transcripcion, titulo y comentario", () => {
-  const m = G.buildUserMessage("mi comentario", "Mi video", "Mi desc", "extra", "TRANS");
-  ok(m.includes("mi comentario") && m.includes("Mi video") && m.includes("TRANS") && m.includes("extra"), "falta contexto");
+t("con padre e hilo, dice a quien contesta el comentario y marca los del canal", () => {
+  const m = UM({ padre: { autor: "@ana", texto: "Bitcoin es un Ponzi como una casa" },
+    hilo: [{ autor: "@ana", texto: "Bitcoin es un Ponzi como una casa" }, { autor: "@Sergi_Andrés", texto: "eso da para vídeo :)", canal: true }] });
+  ok(/ES UNA RESPUESTA DENTRO DE UN HILO\. Contesta a este otro comentario de @ana: «Bitcoin es un Ponzi como una casa»/.test(m), "no dice a quien contesta");
+  ok(m.includes("- TÚ (el canal): «eso da para vídeo :)»"), "no marca la respuesta del canal");
+  ok(!/ABRE EL HILO/.test(m), "no deberia decir que abre el hilo");
+  ok(/NO_RESPONDER/.test(m), "no recuerda la salida NO_RESPONDER");
 });
-t("orienta la longitud en proporcion al comentario, con cifras concretas (objetivo 1.5x-2x, tope real = 2x)", () => {
-  const comentario = "a".repeat(100); // 100 caracteres: objetivoMin=150, objetivoMax y topeDuro coinciden en 200 (2x)
-  const m = G.buildUserMessage(comentario, "T", "", "", null);
-  ok(m.includes("150") && m.includes("200"), "no calcula el objetivo 1.5x-2x a partir del comentario (deberia mencionar 150 y 200)");
-  ok(/dos veces/i.test(m), "no menciona el tope real de 2x (deberia decir 'dos veces')");
-  ok(/no es r[ií]gido/i.test(m), "no deja claro que la orientacion de longitud no es rigida");
+t("sin video identificado lo avisa", () => {
+  ok(/no se ha podido identificar el vídeo/.test(G.buildUserMessage({ commentText: "x", hayVideo: false })), "no avisa");
+  ok(!/no se ha podido identificar/.test(UM({})), "avisa sin motivo");
 });
-t("aplica el minimo de 200 caracteres como tope duro para comentarios muy cortos", () => {
-  const m = G.buildUserMessage("a".repeat(10), "T", "", "", null); // 10 caracteres: 2x=20, por debajo del minimo
-  ok(m.includes("200"), "no aplica el minimo de 200 caracteres como tope duro para comentarios cortos");
+t("longitud: una linea si no pregunta; respuesta directa y tope si pregunta", () => {
+  const sin = UM({ commentText: "Gran vídeo Sergi, sigue así" });
+  ok(/no pregunta nada\. Una línea/.test(sin), "no pide una linea al comentario sin pregunta");
+  const con = UM({ commentText: "¿" + "a".repeat(298) + "?" });   // 300 caracteres
+  ok(/trae una pregunta/.test(con) && con.includes("Nunca más de 600"), "no da el tope de dos veces el comentario");
+  ok(UM({ commentText: "¿y eso?" }).includes("Nunca más de 200"), "no aplica el minimo de 200 como tope");
+  ok(UM({ commentText: "¿" + "a".repeat(2000) }).includes("Nunca más de 900"), "el tope no se acota a 900");
+});
+t("los ejemplos reales van en el mensaje, con el aviso de que no se copian sus datos", () => {
+  const m = UM({ ejemplos: "Comentario: «c»\nTú respondiste: «r :)»" });
+  ok(m.includes("Tú respondiste: «r :)»"), "faltan los ejemplos");
+  ok(/no copies sus afirmaciones, sus cifras ni sus frases/.test(m), "falta el aviso de no copiar datos");
+  ok(!/CÓMO HAS RESPONDIDO/.test(UM({})), "sin ejemplos no deberia salir el encabezado");
 });
 t("sin acortar, no incluye el aviso de reintento", () => {
-  const m = G.buildUserMessage("mi comentario", "T", "", "", null);
-  ok(!/AVISO: tu intento anterior/.test(m), "incluye el aviso de acortar sin que se haya pedido");
+  ok(!/AVISO: tu intento anterior/.test(UM({})), "incluye el aviso de acortar sin que se haya pedido");
 });
 t("con acortar, incluye el aviso de reintento con las cifras exactas recibidas", () => {
-  const m = G.buildUserMessage("mi comentario", "T", "", "", null, { prevLength: 999, maxAllowed: 150 });
+  const m = UM({ acortar: { prevLength: 999, maxAllowed: 150 } });
   ok(/AVISO: tu intento anterior midió 999 caracteres/.test(m), "no menciona la longitud del intento anterior");
   ok(/menos de 150 caracteres/.test(m), "no menciona el limite exacto a respetar");
 });
-t("sin evitarFuga, no incluye el aviso de fuga del prompt", () => {
-  const m = G.buildUserMessage("mi comentario", "T", "", "", null);
-  ok(!/encabezados o delimitadores/.test(m), "incluye el aviso de evitar fuga sin que se haya pedido");
-});
 t("con evitarFuga, incluye el aviso explicito de no repetir encabezados del prompt", () => {
-  const m = G.buildUserMessage("mi comentario", "T", "", "", null, undefined, true);
+  ok(!/encabezados o delimitadores/.test(UM({})), "incluye el aviso de evitar fuga sin que se haya pedido");
+  const m = UM({ evitarFuga: true });
   ok(/AVISO: tu intento anterior repiti[oó]/.test(m), "no incluye el aviso de evitar fuga");
   ok(/COMENTARIO A RESPONDER/.test(m) && /CONTEXTO EXTRA/.test(m), "no cita los encabezados concretos a evitar");
 });
-t("advierte contra partir el desarrollo de un unico punto en varios parrafos", () => {
-  const m = G.buildUserMessage("mi comentario", "T", "", "", null);
-  ok(/un párrafo nuevo es para un punto nuevo/i.test(m), "no advierte contra 'problema' / 'solucion' como parrafos separados");
+
+t("bloque del video: titulo, fecha de publicacion y transcripcion completa", () => {
+  const v = G.buildVideoBlock({ titulo: "Cash out", fecha: "2026-11-05T18:00:00Z", transcript: "hola que tal", fullLength: 12 });
+  ok(v.includes("VÍDEO DEL COMENTARIO: «Cash out» (publicado el 05/11/2026)"), "falta titulo o fecha: " + v);
+  ok(/TRANSCRIPCIÓN DEL VÍDEO \(completa\)/.test(v) && v.endsWith("hola que tal"), "falta la transcripcion");
+  ok(/es del 05\/11\/2026/.test(v), "no avisa de que lo dicho es de la fecha del video");
 });
-t("los ejemplos prevalecen sobre cualquier regla de longitud", () => {
-  const s = G.buildSystemPrompt("", "T", "", "");
-  ok(/JERARQU[IÍ]A/.test(s), "no declara la prelacion");
-  ok(s.indexOf("JERARQU") < s.indexOf("CÓMO ESCRIBES"), "la prelacion va despues de las reglas que debe desempatar");
-  ok(/ejemplos 9, 10, 12 o 13/.test(s), "no nombra los ejemplos largos como autorizados");
-  ok(!/M[aá]ximo \d+ l[ií]neas/i.test(s), "queda un techo de lineas en el system prompt");
+t("bloque del video: si la transcripcion esta cortada o falta, lo dice", () => {
+  const c = G.buildVideoBlock({ titulo: "T", transcript: "a".repeat(100), truncated: true, fullLength: 250000 });
+  ok(/CORTADA: solo ves los primeros 100 caracteres de 250000/.test(c), "no avisa del corte: " + c.slice(0, 200));
+  ok(/no afirmes que algo «no sale»/.test(c), "no prohibe afirmar lo que no ve");
+  const s = G.buildVideoBlock({ titulo: "T" });
+  ok(/TRANSCRIPCIÓN DEL VÍDEO: no disponible/.test(s), "no avisa de que no hay transcripcion");
+  eq(G.buildVideoBlock({}), "", "sin datos del video deberia ir vacio");
+  ok(/subtítulos automáticos/.test(G.buildVideoBlock({ titulo: "T", transcript: "x y z", automatica: true })), "no avisa de subtitulos automaticos");
 });
 
-t("el system prompt conserva la persona y los 13 ejemplos", () => {
-  const s = G.buildSystemPrompt("", "T", "", "");
+t("el system prompt es estable: no lleva nada del video ni del comentario", () => {
+  const s = G.buildSystemPrompt("", "", "");
   ok(/Sergi Andr/.test(s), "se ha perdido la persona");
-  eq((s.match(/^Ejemplo \d+/gm) || []).length, 13, "no hay 13 ejemplos");
-  ok(/Gr[aà]cies/.test(s), "falta el ejemplo en catalan");
+  eq(s, G.buildSystemPrompt("", "", ""), "deberia ser identico entre llamadas (cache de la API)");
+  ok(!/^Ejemplo \d+/m.test(s), "siguen los 13 ejemplos largos que no eran su voz");
+  ok(!/PATRÓN DE RESPUESTA/.test(s) && !/Termina con una pregunta técnica/.test(s), "sigue la plantilla validar-matizar-preguntar");
+  ok(!/imita.*muletillas/i.test(s), "sigue pidiendo imitar muletillas");
 });
-t("añade el bloque de precision y el de instrucciones permanentes", () => {
-  const s = G.buildSystemPrompt("", "T", "", "No menciones clientes");
-  ok(/No inventes cifras/.test(s), "falta la regla de precision");
-  ok(/No menciones clientes/.test(s), "no ha incorporado las instrucciones permanentes");
+t("el system prompt lleva voz corta, prudencia, a quien va el comentario, seguridad y formato", () => {
+  const s = G.buildSystemPrompt("", "", "");
+  ok(/CÓMO CONTESTAS/.test(s) && /una sola línea/.test(s), "falta la voz corta");
+  ok(/PRUDENCIA \(regla dura/.test(s) && /en tu caso/.test(s) && /salvo que ese dato exacto esté en la transcripción/.test(s), "falta la prudencia");
+  ok(/A QUIÉN LE HABLA EL COMENTARIO/.test(s) && /NO_RESPONDER: motivo/.test(s), "falta el protocolo de no responder");
+  ok(/SEGURIDAD \(regla dura/.test(s) && /FORMATO:/.test(s) && /PROHIBIDO:/.test(s), "se ha perdido una regla dura");
+  ok(s.indexOf("PRUDENCIA (regla dura") < s.indexOf("SEGURIDAD (regla dura"), "orden raro");
+});
+t("las reglas del documento, el contexto extra y las instrucciones permanentes van despues, y la prudencia manda", () => {
+  const s = G.buildSystemPrompt("No menciones clientes", "REGLAS DE VOZ\n- contrapregunta corta", "el video cubre DAC8");
+  ok(s.includes("- contrapregunta corta") && /gana la PRUDENCIA de arriba/.test(s), "faltan las reglas o su jerarquia");
+  ok(s.includes("No menciones clientes") && s.includes("el video cubre DAC8"), "faltan instrucciones o contexto");
+  ok(s.indexOf("TUS REGLAS") > s.indexOf("FORMATO:"), "las reglas del documento deberian ir al final");
+});
+
+console.log("\nMODELOS Y LLAMADA A LA API (v2.11.0)");
+
+t("paramsModelo: clasicos con budget_tokens o temperature; modernos solo adaptive + effort", () => {
+  eq(JSON.stringify(G.paramsModelo("claude-sonnet-4-6", true)), '{"thinking":{"type":"enabled","budget_tokens":2000}}', "sonnet 4.6 con razonamiento");
+  eq(JSON.stringify(G.paramsModelo("claude-sonnet-4-6", false)), '{"temperature":0.7}', "sonnet 4.6 sin razonamiento");
+  eq(JSON.stringify(G.paramsModelo("claude-haiku-4-5-20251001", false, "clasificar")), '{"temperature":0}', "clasificar en clasico");
+  for (const m of ["claude-sonnet-5", "claude-opus-5", "claude-sonnet-5-6", "claude-opus-5-5", "claude-haiku-5-5", "modelo-futuro"]) {
+    const p = G.paramsModelo(m, true);
+    ok(p.thinking.type === "adaptive" && p.output_config.effort === "medium" && !("temperature" in p) && !("budget_tokens" in p.thinking), m + ": " + JSON.stringify(p));
+    eq(G.paramsModelo(m, false).output_config.effort, "low", m + " sin razonamiento");
+    eq(G.paramsModelo(m, true, "clasificar").output_config.effort, "low", m + " clasificar");
+  }
+});
+t("motivoNoResponder reconoce la salida y no confunde una respuesta normal", () => {
+  eq(G.motivoNoResponder("NO_RESPONDER: habla con otro espectador"), "habla con otro espectador", "motivo");
+  eq(G.motivoNoResponder("  «NO_RESPONDER: no se entiende»"), "no se entiende", "con comillas");
+  ok(G.motivoNoResponder("NO_RESPONDER"), "sin motivo deberia dar uno por defecto");
+  eq(G.motivoNoResponder("No, responder a eso da para vídeo :)"), null, "una respuesta normal no es NO_RESPONDER");
+  eq(G.motivoNoResponder("Gracias a ti!"), null, "respuesta normal");
 });
 
 console.log("\nPARSEO DE FORMATOS DE SUBTITULOS");
@@ -222,7 +275,8 @@ console.log("\nRENDIMIENTO");
 t("conTope corta una promesa colgada", async () => {
   // comprobacion sincrona del contrato: devuelve una promesa que rechaza
   const p = G.conTope(new Promise(() => {}), 10, "timeout");
-  ok(p instanceof Promise, "no devuelve promesa");
+  p.catch(() => {});   // el rechazo llega a los 10 ms: sin esto tumbaba las pruebas asincronas que tardan mas
+  ok(typeof p.then === "function", "no devuelve promesa");
 });
 
 t("las cinco estrategias se lanzan, no se encadenan", () => {
@@ -325,6 +379,58 @@ ta("handleTranscript deduplica dos llamadas concurrentes para el mismo videoId (
       `deduplicacion incorrecta: ${fetchCalls} llamadas a fetch para dos peticiones concurrentes del mismo video (se esperaban ${llamadasUnaVez}, las de una sola peticion)`);
   } finally {
     sandbox.fetch = origFetch;
+  }
+});
+
+function storeFalso(store) {
+  return {
+    get: async (d) => {
+      if (d === null) return { ...store };
+      if (typeof d === "string") return { [d]: store[d] };
+      const o = {}; for (const k of Object.keys(d || {})) o[k] = k in store ? store[k] : d[k]; return o;
+    },
+    set: async (o) => { Object.assign(store, o); },
+  };
+}
+
+ta("v2.10.4: handleTranscript pide primero la transcripcion al motor (API oficial) y no toca las estrategias del navegador", async () => {
+  const falso = storeFalso({ motorClave: "k" });
+  const origGet = sandbox.chrome.storage.local.get, origSet = sandbox.chrome.storage.local.set, origFetch = sandbox.fetch;
+  sandbox.chrome.storage.local.get = falso.get; sandbox.chrome.storage.local.set = falso.set;
+  const urls = [];
+  sandbox.fetch = async (url) => {
+    urls.push(String(url));
+    if (String(url).includes("yt=transcripcion")) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, text: "La NSA pide cambiar el cifrado por los ordenadores cuanticos y esto afecta a Bitcoin.", fullLength: 84, lang: "es", kind: "automatica" }) };
+    }
+    throw new Error("no deberia llamar al navegador");
+  };
+  try {
+    const r = await G.handleTranscript({ videoId: "MOTORVID001" });
+    eq(r.ok, true, "deberia traer la transcripcion del motor");
+    eq(r.source, "motor", "la fuente deberia ser el motor");
+    ok(r.text.includes("cuanticos"), "el texto no es el del motor");
+    ok(urls.length === 1 && urls[0].includes("v=MOTORVID001"), `deberia haber una sola llamada, al motor (hubo ${urls.length})`);
+  } finally {
+    sandbox.chrome.storage.local.get = origGet; sandbox.chrome.storage.local.set = origSet; sandbox.fetch = origFetch;
+  }
+});
+
+ta("v2.10.4: si el motor falla, handleTranscript sigue con las estrategias del navegador", async () => {
+  const falso = storeFalso({ motorClave: "k" });
+  const origGet = sandbox.chrome.storage.local.get, origSet = sandbox.chrome.storage.local.set, origFetch = sandbox.fetch;
+  sandbox.chrome.storage.local.get = falso.get; sandbox.chrome.storage.local.set = falso.set;
+  let navegador = 0;
+  sandbox.fetch = async (url) => {
+    if (String(url).includes("yt=transcripcion")) return { ok: true, status: 200, text: async () => JSON.stringify({ ok: false, error: "sin subtitulos" }) };
+    navegador++; throw new Error("sin red");
+  };
+  try {
+    const r = await G.handleTranscript({ videoId: "MOTORFALLA01" });
+    eq(r.ok, false, "sin motor ni navegador no hay transcripcion");
+    ok(navegador > 0, "deberia haber probado las estrategias del navegador");
+  } finally {
+    sandbox.chrome.storage.local.get = origGet; sandbox.chrome.storage.local.set = origSet; sandbox.fetch = origFetch;
   }
 });
 
@@ -441,27 +547,32 @@ const EJ = [
   { id: "4", tipo: "ia", comentario: "Gran video", respuesta_final: "Gracias! :)" },
 ];
 
-t("elegirEjemplos pone primero los parecidos al comentario y prefiere los escritos por Sergi", () => {
+t("elegirEjemplos pone primero los parecidos al comentario y NUNCA usa las de la IA ni las marcadas «no»", () => {
   const r = G.elegirEjemplos("Me parece que metes miedo, el p2p en efectivo Hacienda no lo ve", EJ, 2);
   eq(r.length, 2, "numero de ejemplos");
   eq(r[0].id, "2", "el mas parecido (y escrito a mano) deberia ir primero");
   ok(r.every((e) => e.id !== "3"), "la LLC no tiene nada que ver");
-});
-
-t("buildSystemPrompt con aprendizaje sustituye los 13 ejemplos fijos y conserva precision y seguridad", () => {
-  const ej = G.elegirEjemplos("p2p Hacienda", EJ.concat(EJ.map((e, i) => ({ ...e, id: "x" + i, respuesta_final: e.respuesta_final + " " + i }))), 10);
-  const sp = G.buildSystemPrompt("", "Cash out", "", "", { reglas: "REGLAS DE VOZ\n- contrapregunta corta", ejemplos: ej.map(G.formatoEjemplo).join("\n\n"), n: ej.length });
-  ok(!sp.includes("Ejemplo 1 (técnico/fiscal)"), "siguen los ejemplos fijos");
-  ok(!sp.includes("cierra con humildad"), "sigue la regla fija de las criticas");
-  ok(sp.includes("contrapregunta corta") && sp.includes("cuando he dicho yo eso?"), "faltan reglas o ejemplos reales");
-  ok(sp.includes("PRECISIÓN (regla dura") && sp.includes("SEGURIDAD (regla dura") && sp.includes("FORMATO:"), "se ha perdido una regla dura");
-  const sin = G.buildSystemPrompt("", "Cash out", "", "", null);
-  ok(sin.includes("Ejemplo 1 (técnico/fiscal)"), "sin aprendizaje deben seguir los fijos");
+  const todos = G.elegirEjemplos("Gran video", EJ.concat([
+    { id: "5", tipo: "canal", comentario: "Gran video", respuesta_final: "de autoria desconocida" },
+    { id: "6", tipo: "a_mano", ejemplo: "no", comentario: "Gran video", respuesta_final: "borrada del canal" }]), 10);
+  ok(todos.every((e) => !["4", "5", "6"].includes(e.id)), "ha colado una respuesta de la IA, de autoria desconocida o marcada «no»");
 });
 
 t("formatoEjemplo de una editada enseña lo que propuso la IA y lo que publico Sergi", () => {
   const f = G.formatoEjemplo({ tipo: "editada", comentario: "c", respuesta_ia: "Excelente pregunta…", respuesta_final: "corto :)" });
-  ok(f.includes("La IA propuso: «Excelente pregunta…»") && f.includes("Sergi lo cambió y publicó: «corto :)»"), f);
+  ok(f.includes("La IA propuso: «Excelente pregunta…»") && f.includes("Tú lo cambiaste y publicaste: «corto :)»"), f);
+  ok(G.formatoEjemplo({ tipo: "historico", comentario: "c", respuesta_final: "r" }).includes("Tú respondiste: «r»"), "formato normal");
+});
+
+t("los ejemplos fijos de reserva son voz real: cortos y sin plantilla", () => {
+  const VOZ = vm.runInContext("VOZ_FIJA", sandbox);
+  ok(VOZ.length >= 8, "pocos ejemplos de reserva");
+  ok(VOZ.every((e) => G.esVozReal(e) && e.respuesta_final.length <= 120), "alguno no es valido o es largo");
+  ok(!VOZ.some((e) => /¡|Excelente|sentido a medias/.test(e.respuesta_final)), "alguno suena a IA");
+});
+
+t("soloReglasVigentes quita el historial «(Actualizado el…)» que no es una regla", () => {
+  eq(G.soloReglasVigentes("REGLAS DE VOZ\n- corto\n(Actualizado el 21/12/2026 a partir de 2 respuestas nuevas. Bla.)\n"), "REGLAS DE VOZ\n- corto", "no lo quita");
 });
 
 ta("handleGuardarRespuesta guarda en la cola y la manda al motor en lote; sin clave, queda en la cola", async () => {
@@ -491,31 +602,180 @@ ta("handleGuardarRespuesta guarda en la cola y la manda al motor en lote; sin cl
   }
 });
 
-ta("handleGenerate mete en el prompt las respuestas reales del motor (y las cachea una hora)", async () => {
-  const store = { apiKey: "sk-ant-test", motorClave: "k", aprender: true, extendedThinking: false };
-  const origGet = sandbox.chrome.storage.local.get, origSet = sandbox.chrome.storage.local.set, origFetch = sandbox.fetch;
-  sandbox.chrome.storage.local.get = async (d) => { const o = {}; for (const k of Object.keys(d)) o[k] = k in store ? store[k] : d[k]; return o; };
-  sandbox.chrome.storage.local.set = async (o) => { Object.assign(store, o); };
-  let llamadasMotor = 0, system = "";
-  const muchos = Array.from({ length: 12 }, (_, i) => ({ id: "e" + i, tipo: "historico", comentario: "p2p Hacienda efectivo " + i, respuesta_final: "respuesta real " + i }));
-  sandbox.fetch = async (url, opts) => {
-    if (String(url).includes("api.anthropic.com")) {
-      system = JSON.parse(opts.body).system;
-      return { ok: true, status: 200, json: async () => ({ content: [{ type: "text", text: "vale :)" }] }) };
+// Almacen y red de mentira para las pruebas de handleGenerate y compañia.
+function conEntorno(store, fetchFalso, fn) {
+  return async () => {
+    const origGet = sandbox.chrome.storage.local.get, origSet = sandbox.chrome.storage.local.set, origFetch = sandbox.fetch;
+    sandbox.chrome.storage.local.get = async (d) => {
+      if (typeof d === "string") return d in store ? { [d]: store[d] } : {};
+      const o = {}; for (const k of Object.keys(d || {})) o[k] = k in store ? store[k] : d[k]; return o;
+    };
+    sandbox.chrome.storage.local.set = async (o) => { Object.assign(store, JSON.parse(JSON.stringify(o))); };
+    sandbox.fetch = fetchFalso;
+    vm.runInContext("memCache", sandbox).clear();
+    try { await fn(); } finally {
+      sandbox.chrome.storage.local.get = origGet; sandbox.chrome.storage.local.set = origSet; sandbox.fetch = origFetch;
     }
+  };
+}
+const respuestaApi = (texto, extra = {}) => ({ ok: true, status: 200, json: async () => ({ content: [{ type: "thinking", thinking: "" }, { type: "text", text: texto }], stop_reason: "end_turn", ...extra }) });
+const errorApi = (status, message) => ({ ok: false, status, json: async () => ({ error: { message } }) });
+
+{
+  const store = { apiKey: "sk-ant-test", motorClave: "k", aprender: true, extendedThinking: true, model: "claude-sonnet-4-6",
+    "tc4:VIDEO123456": { ts: Date.now(), value: { ok: true, text: "en el video digo que hola", truncated: true, fullLength: 99999, kind: "automatica", videoTitulo: "Cash out sin sustos", videoFecha: "2026-11-05T18:00:00Z" } } };
+  let llamadasMotor = 0, cuerpo = null;
+  const muchos = Array.from({ length: 12 }, (_, i) => ({ id: "e" + i, tipo: "historico", comentario: "p2p Hacienda efectivo " + i, respuesta_final: "respuesta real " + i }))
+    .concat([{ id: "ia1", tipo: "ia", comentario: "p2p Hacienda efectivo", respuesta_final: "RESPUESTA DE LA IA" }]);
+  ta("handleGenerate: reglas en el sistema (con cache), video en su bloque, ejemplos reales y contexto del hilo en el mensaje", conEntorno(store, async (url, opts) => {
+    if (String(url).includes("api.anthropic.com")) { cuerpo = JSON.parse(opts.body); return respuestaApi("vale :)"); }
     llamadasMotor++;
     return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, reglas: "REGLAS DE VOZ\n- corto", ejemplos: muchos }) };
-  };
-  try {
-    const r = await G.handleGenerate({ commentText: "el p2p en efectivo Hacienda no lo ve", videoTitle: "Cash out" });
-    eq(r.ok, true, "deberia generar");
-    ok(system.includes("respuesta real") && system.includes("- corto"), "el prompt no lleva lo aprendido");
-    await G.handleGenerate({ commentText: "otro", videoTitle: "Cash out" });
+  }, async () => {
+    const r = await G.handleGenerate({ commentText: "el p2p en efectivo Hacienda no lo ve", videoId: "VIDEO123456", transcript: "en el video digo que hola",
+      autor: "@pepe", padre: { autor: "@ana", texto: "el efectivo es invisible para todos" }, hilo: [{ autor: "@ana", texto: "el efectivo es invisible para todos" }] });
+    eq(r.ok, true, "deberia generar"); eq(r.reply, "vale :)", "respuesta"); eq(r.videoTitulo, "Cash out sin sustos", "titulo del video del motor");
+    eq(cuerpo.system.length, 2, "dos bloques de sistema");
+    ok(cuerpo.system[0].text.includes("- corto") && cuerpo.system[0].cache_control, "las reglas no van en el primer bloque o falta la cache");
+    ok(!cuerpo.system[0].text.includes("Cash out"), "el primer bloque no deberia llevar nada del video");
+    ok(cuerpo.system[1].text.includes("«Cash out sin sustos» (publicado el 05/11/2026)") && cuerpo.system[1].text.includes("CORTADA") &&
+      cuerpo.system[1].text.includes("subtítulos automáticos") && cuerpo.system[1].cache_control, "bloque del video: " + cuerpo.system[1].text.slice(0, 300));
+    const m = cuerpo.messages[0].content;
+    ok(m.includes("respuesta real") && !m.includes("RESPUESTA DE LA IA"), "ejemplos: faltan los reales o ha colado el de la IA");
+    ok(m.includes("@ana") && m.includes("AUTOR DEL COMENTARIO: @pepe") && /HOY ES: /.test(m), "falta el contexto del hilo");
+    eq(JSON.stringify(cuerpo.thinking), '{"type":"enabled","budget_tokens":2000}', "parametros de Sonnet 4.6");
+    ok(!("temperature" in cuerpo) && cuerpo.model === "claude-sonnet-4-6", "modelo o temperatura");
+    await G.handleGenerate({ commentText: "otro", videoId: "VIDEO123456" });
     eq(llamadasMotor, 1, "el contexto deberia venir de la cache la segunda vez");
-  } finally {
-    sandbox.chrome.storage.local.get = origGet; sandbox.chrome.storage.local.set = origSet; sandbox.fetch = origFetch;
-  }
-});
+  }));
+}
+
+ta("handleGenerate: sin motor usa los ejemplos fijos de voz real y no lleva bloque de video si no sabe nada de el", conEntorno(
+  { apiKey: "sk-ant-test", motorClave: "", extendedThinking: false, model: "claude-sonnet-4-6" },
+  async (url, opts) => { sandbox.__cuerpo = JSON.parse(opts.body); return respuestaApi("Gracias a ti!"); },
+  async () => {
+    const r = await G.handleGenerate({ commentText: "Me ha encantado, gracias" });
+    eq(r.ok, true, "deberia generar");
+    const c = sandbox.__cuerpo;
+    eq(c.system.length, 1, "sin video, un solo bloque");
+    ok(c.messages[0].content.includes("Tú respondiste: «Gracias a ti!! Abrazo»"), "faltan los ejemplos fijos de voz real");
+    ok(/no se ha podido identificar el vídeo/.test(c.messages[0].content), "no avisa de que no hay video");
+    eq(c.temperature, 0.7, "sin razonamiento en un clasico va temperature");
+  }));
+
+ta("handleGenerate: «NO_RESPONDER: motivo» se convierte en saltar (no se publica nada)", conEntorno(
+  { apiKey: "sk-ant-test", motorClave: "" },
+  async () => respuestaApi("NO_RESPONDER: conversación entre dos espectadores"),
+  async () => {
+    const r = await G.handleGenerate({ commentText: "@juan eso no es así" });
+    eq(r.ok, true, "ok"); eq(r.saltar, true, "deberia saltar"); eq(r.motivo, "conversación entre dos espectadores", "motivo");
+    ok(!("reply" in r), "no deberia traer respuesta que publicar");
+  }));
+
+{
+  const cuerpos = [];
+  ta("llamarClaude: si la API rechaza los parametros, reintenta UNA vez con los de la otra familia", conEntorno(
+    { apiKey: "sk-ant-test", motorClave: "", extendedThinking: true, model: "claude-raro-9" },
+    async (url, opts) => {
+      const b = JSON.parse(opts.body); cuerpos.push(b);
+      return b.thinking?.type === "adaptive" ? errorApi(400, "adaptive thinking is not supported on this model") : respuestaApi("ok");
+    },
+    async () => {
+      const r = await G.handleTest();
+      eq(r.ok, true, "deberia acabar bien: " + r.error);
+      eq(cuerpos.length, 2, "dos llamadas");
+      eq(cuerpos[0].thinking.type, "adaptive", "primero como moderno");
+      eq(cuerpos[1].thinking.type, "enabled", "luego como clasico");
+    }));
+}
+
+{
+  let n = 0;
+  ta("llamarClaude: una respuesta cortada (max_tokens) no se da por buena y un rechazo no se reintenta", conEntorno(
+    { apiKey: "sk-ant-test", motorClave: "" },
+    async () => { n++; return n === 1 ? respuestaApi("Sí, depende de", { stop_reason: "max_tokens" }) : respuestaApi("", { stop_reason: "refusal", content: [] }); },
+    async () => {
+      const r = await G.handleGenerate({ commentText: "hola" });
+      eq(r.ok, false, "no deberia darse por buena");
+      eq(n, 2, "la cortada se reintenta una vez; el rechazo corta los reintentos");
+      ok(/rechazado/.test(r.error), "error: " + r.error);
+    }));
+}
+
+{
+  const cuerpos = [];
+  ta("handleClassifyScams usa los parametros de clasificar del modelo y devuelve los veredictos", conEntorno(
+    { apiKey: "sk-ant-test", motorClave: "", model: "claude-sonnet-5-6" },
+    async (url, opts) => { cuerpos.push(JSON.parse(opts.body)); return respuestaApi('[{"id":"u1","tipo":"estafa","motivo":"asesor","marca":"qevorum"}]'); },
+    async () => {
+      const r = await G.handleClassifyScams({ items: [{ id: "u1", autor: "@x", texto: "escribe a mi asesor" }] });
+      eq(r.ok, true, "ok"); eq(r.items[0].tipo, "estafa", "tipo");
+      ok(!("temperature" in cuerpos[0]) && cuerpos[0].output_config.effort === "low", "parametros: " + JSON.stringify(cuerpos[0]).slice(0, 200));
+    }));
+}
+
+{
+  const store = { apiKey: "sk-ant-test", motorClave: "k", aprender: true,
+    ytrContexto: { fecha: new Date().toISOString(), reglas: "", ejemplos: [{ id: "e1", tipo: "historico", comentario: "c", respuesta_final: "r" }] },
+    "tc4:VIDEO123456": { ts: Date.now(), value: { ok: true, text: "t", videoTitulo: "Titulo del motor" } } };
+  const enviados = [];
+  ta("handleGuardarRespuesta: lo publicado ya NO entra como ejemplo, y rellena el titulo del video si falta", conEntorno(store,
+    async (url, opts) => { enviados.push(JSON.parse(opts.body)); return { ok: true, status: 200, text: async () => '{"ok":true,"nuevas":1}' }; },
+    async () => {
+      const r = await G.handleGuardarRespuesta({ fila: { id: "z", tipo: "ia", comentario: "c2", respuesta_final: "de la IA", video_id: "VIDEO123456", video_titulo: "", respondido_a: "Ugx1" } });
+      eq(r.guardada, true, "deberia mandarse");
+      eq(store.ytrContexto.ejemplos.length, 1, "la respuesta publicada se ha colado en los ejemplos");
+      eq(enviados[0].filas[0].video_titulo, "Titulo del motor", "no rellena el titulo");
+      eq(enviados[0].filas[0].respondido_a, "Ugx1", "no manda a que comentario respondia");
+    }));
+}
+
+{
+  const store = { apiKey: "", motorClave: "k", ytrOcultados: [] };
+  const lotes = [];
+  let soltar = null;
+  ta("handleGuardarOcultado: dos ocultados a la vez no mandan la misma fila dos veces", conEntorno(store,
+    async (url, opts) => {
+      const b = JSON.parse(opts.body); lotes.push(b.filas.map((f) => f.comentario));
+      if (lotes.length === 1) await new Promise((res) => { soltar = res; });   // el primer envio se queda esperando
+      return { ok: true, status: 200, text: async () => '{"ok":true}' };
+    },
+    async () => {
+      const p1 = G.handleGuardarOcultado({ fila: { comentario: "uno" } });
+      await new Promise((r) => setTimeout(r, 20));
+      const p2 = G.handleGuardarOcultado({ fila: { comentario: "dos" } });
+      await new Promise((r) => setTimeout(r, 20));
+      soltar();
+      await Promise.all([p1, p2]);
+      eq(JSON.stringify(lotes), '[["uno"],["dos"]]', "cada fila deberia ir una sola vez");
+      eq(store.ytrOcultados.length, 0, "la cola deberia quedar vacia");
+    }));
+}
+
+{
+  const store = { apiKey: "", motorClave: "k" };
+  ta("transcripcion: guarda titulo y fecha del motor, corta a 60.000 y avisa; sin subtitulos conserva titulo y fecha", conEntorno(store,
+    async (url) => {
+      const u = new URL(String(url));
+      if (u.hostname !== "script.google.com") throw new Error("sin red");
+      const v = u.searchParams.get("v");
+      const j = v === "AAAAAAAAAAA"
+        ? { ok: true, text: "p ".repeat(40000), fullLength: 80000, lang: "es", kind: "manual", titulo: "Largo", fecha: "2026-12-01T10:00:00Z" }
+        : { ok: false, error: "el vídeo no tiene subtítulos (todavía)", titulo: "Sin subs", fecha: "2026-12-20T10:00:00Z" };
+      return { ok: true, status: 200, text: async () => JSON.stringify(j) };
+    },
+    async () => {
+      const a = await G.handleTranscript({ videoId: "AAAAAAAAAAA" });
+      eq(a.ok, true, "ok"); eq(a.text.length, 60000, "tope de 60.000"); eq(a.truncated, true, "deberia avisar del corte");
+      eq(a.videoTitulo, "Largo", "titulo"); eq(a.videoFecha, "2026-12-01T10:00:00Z", "fecha");
+      ok(store["tc4:AAAAAAAAAAA"], "no ha guardado la cache con el prefijo nuevo");
+      const d = await G.datosVideo("AAAAAAAAAAA");
+      eq(d.titulo, "Largo", "datosVideo"); eq(d.truncated, true, "datosVideo truncated");
+      const b = await G.handleTranscript({ videoId: "BBBBBBBBBBB" });
+      eq(b.ok, false, "sin subtitulos"); eq(b.videoTitulo, "Sin subs", "aun sin subtitulos se conserva el titulo");
+      eq((await G.datosVideo("BBBBBBBBBBB")).fecha, "2026-12-20T10:00:00Z", "fecha sin subtitulos");
+    }));
+}
 
 (async () => {
   for (const { name, fn } of asyncTests) {

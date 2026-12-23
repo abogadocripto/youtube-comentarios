@@ -29,6 +29,11 @@
   const BTN_CLASS = "yra2-btn";
   const MARK = "data-yra2";
   const LABEL_IDLE = "✨ Responder con IA";
+  // El canal ya contesto despues de este comentario: el boton sigue, pero con otro texto, para que en una ronda solo se
+  // pulsen los «✨ Responder con IA» (v2.11.0).
+  const LABEL_HECHO = "✨ Volver a responder";
+  const MSG_MOVIDA = "La lista ha cambiado: no se ha publicado. Vuelve a pulsar.";
+  const MSG_INCIERTO = "No he podido confirmar si se publicó: compruébalo antes de repetir.";
 
   // send()'s generico es de 45 s (pensado para idas y vueltas cortas), pero
   // GENERATE_REPLY la bate de largo: background.js reintenta hasta 3 veces
@@ -40,6 +45,8 @@
   // tarde, se descartaba en silencio): un reintento perfectamente valido se
   // reportaba como fallo (hallazgo de revision).
   const GEN_REPLY_TIMEOUT_MS = 150000;
+  // Cuanto se sigue mirando si una respuesta ha salido, tras los primeros 6 s (el banco de pruebas lo acorta).
+  const CONFIRMAR_MS = window.__YRA2_CONFIRMAR_MS__ || 24000;
 
   // apiKey NO esta en este DEFAULTS a proposito (hallazgo de revision): el
   // content script corre inyectado en studio.youtube.com, y aunque el
@@ -74,6 +81,10 @@
   const state = {
     active: false,
     busy: false, // cerrojo: un solo flujo simultaneo
+    ocultando: false, // el cerrojo lo tiene la limpieza (no una respuesta)
+    enCola: false, // un «Responder con IA» espera a que la limpieza suelte el cerrojo
+    saltados: {}, // comentarios que la IA no ha contestado porque duda (yraSaltados)
+    ajenos: new WeakSet(), // botones ya leidos que no son «Responder»
     cfg: { ...DEFAULTS },
     observer: null,
     scanTimer: null,
@@ -93,6 +104,8 @@
     "ytcp-comment-info",
     "ytcp-comment-snippet",
   ];
+
+  const EN_HILO = THREAD_TAGS.join(", ");
 
   const COMMENT_SELECTORS = [
     "ytcp-comment-thread",
@@ -208,6 +221,7 @@
   async function activate() {
     state.active = true;
     state.cfg = await getSettings();
+    state.saltados = (await leerLocal({ yraSaltados: {} })).yraSaltados || {};
     log("Activado en", location.pathname);
 
     state.observer = new MutationObserver(() => {
@@ -217,6 +231,7 @@
     state.observer.observe(document.body, { childList: true, subtree: true });
 
     document.addEventListener("click", onClickEnviar, true);
+    pintarEstado();
     scan();
     // Red de seguridad mientras Studio carga en diferido. A diferencia de la
     // v1 no se apaga a los 2 minutos: el scroll infinito de comentarios sigue
@@ -231,7 +246,7 @@
       // fila distinta se queda sin boton para siempre: el corte por
       // WeakSet en scan() lo descarta en la primera linea sin comprobar si
       // el boton sigue realmente presente (hallazgo de revision).
-      if (ciclosRed % 12 === 0) state.processed = new WeakSet();
+      if (ciclosRed % 12 === 0) { state.processed = new WeakSet(); state.ajenos = new WeakSet(); }
       vigilarVersion(ciclosRed);
       if (!chrome.runtime?.id) return;
       scan();
@@ -256,7 +271,7 @@
     state.observer = null;
     clearTimeout(state.scanTimer);
     clearInterval(state.scanTimer2);
-    document.querySelectorAll(`.${BTN_CLASS}, .yra2-panel, .yra2-toast, .yra2-countdown, .yra2-scam-tag`).forEach((e) => e.remove());
+    document.querySelectorAll(`.${BTN_CLASS}, .yra2-panel, .yra2-toast, .yra2-countdown, .yra2-scam-tag, .yra2-saltado, #yra2-estado`).forEach((e) => e.remove());
     document.querySelectorAll(".yra2-scam-hit, .yra2-oculto").forEach((e) => e.classList.remove("yra2-scam-hit", "yra2-oculto"));
     document.removeEventListener("click", onClickEnviar, true);
     state.processed = new WeakSet();
@@ -275,20 +290,25 @@
     // y colgarle nuestro boton al lado seria un error.
     const openFields = visibleFields();
 
-    // Via principal: anclar en el boton nativo "Responder" de cada fila. Es el
+    repasarBotones();
+
+    // Via principal: anclar en el boton nativo "Responder" de CADA comentario. Es el
     // ancla mas estable porque siempre existe y siempre esta en la barra de
-    // acciones correcta.
+    // acciones correcta. Desde la v2.11.0 tambien en las RESPUESTAS de un hilo: en el
+    // DOM real cada comentario es un ytcp-comment y antes solo tenia boton el que abre
+    // el hilo, asi que las replicas de los espectadores se quedaban sin contestar (49
+    // hilos, auditoria del 22/12/2026) o se contestaba al comentario que no era.
     document.querySelectorAll("ytcp-button, button, tp-yt-paper-button").forEach((b) => {
-      if (state.processed.has(b)) return;
+      if (state.processed.has(b) || state.ajenos.has(b)) return;
       if (b.classList.contains(BTN_CLASS)) return;
       if (b.id === "submit-button") return;
       const t = txt(b).toLowerCase();
       const al = (b.getAttribute("aria-label") || "").trim().toLowerCase();
-      if (!OPEN_TEXTS.includes(t) && !OPEN_TEXTS.includes(al)) return;
+      if (!OPEN_TEXTS.includes(t) && !OPEN_TEXTS.includes(al)) { if (t || al) state.ajenos.add(b); return; }
       if (!isVisible(b)) return;
       if (b.closest("div[contenteditable='true']")) return;
 
-      const row = findThreadRoot(b);
+      const row = unidadDe(b);
       if (!row) return;
       if (openFields.some((f) => row.contains(f))) return; // caja abierta: reintentar luego
       if (row.querySelector(`.${BTN_CLASS}`)) { state.processed.add(b); return; }
@@ -298,6 +318,7 @@
       // para siempre.
       const text = extractCommentText(row);
       if (!text) return;
+      if (esPropio(autorDeFila(row))) return; // los comentarios de Sergi y de ACADI no se contestan
 
       const bar = b.parentElement;
       if (!bar) return;
@@ -310,16 +331,19 @@
     // el nodo: ytcp-comment-info y ytcp-comment-thread son el mismo comentario,
     // y la barra de acciones donde va el boton cuelga de la segunda, asi que
     // mirar solo dentro de la primera producia un boton duplicado por fila.
+    // Con el DOM actual (ytcp-comment) no hace falta: basta la via principal.
     for (const sel of COMMENT_SELECTORS) {
       document.querySelectorAll(sel).forEach((node) => {
         if (state.processed.has(node)) return;
         if (node.closest("div[contenteditable='true']")) return;
+        if (node.closest("ytcp-comment") || node.querySelector("ytcp-comment")) return;
 
         const row = findThreadRoot(node);
         if (!row) return;
         if (openFields.some((f) => row.contains(f))) return;
         if (row.querySelector(`.${BTN_CLASS}`)) { state.processed.add(node); return; }
         if (!extractCommentText(row)) return;
+        if (esPropio(autorDeFila(row))) return;
 
         const opener = findOpenReplyButton(row);
         const bar = (opener && opener.parentElement) || findActionContainer(row);
@@ -329,6 +353,31 @@
         injectButton(bar, row, opener);
       });
     }
+    repasarBotones();
+  }
+
+  // Studio recicla las cajas de la lista: el boton puede estar ahora en el comentario de otro. En cada pasada se pone al
+  // dia lo que dice (pendiente o ya contestado), la etiqueta «⏭ No respondido» y se quita de los comentarios propios.
+  function repasarBotones() {
+    document.querySelectorAll(`.${BTN_CLASS}`).forEach((btn) => {
+      if (btn.disabled) return; // flujo en marcha
+      const row = unidadDe(btn);
+      if (!row) return;
+      const texto = extractCommentText(row);
+      const autor = autorDeFila(row);
+      if (esPropio(autor)) { btn.parentElement?.querySelector(":scope > .yra2-saltado")?.remove(); btn.remove(); return; }
+      const label = yaContestado(row) ? LABEL_HECHO : LABEL_IDLE;
+      if (btn.textContent !== label) btn.textContent = label;
+      const s = texto ? state.saltados[claveDe(autor, texto)] : null;
+      const tag = btn.parentElement?.querySelector(":scope > .yra2-saltado");
+      if (!s) { tag?.remove(); return; }
+      const dice = `⏭ No respondido: ${s.motivo}`;
+      if (tag) { if (tag.textContent !== dice) tag.textContent = dice; return; }
+      const el = document.createElement("span");
+      el.className = "yra2-saltado";
+      el.textContent = dice;
+      btn.insertAdjacentElement("afterend", el);
+    });
   }
 
   function injectButton(container, rowRoot, opener) {
@@ -371,6 +420,99 @@
       n = n.parentElement;
     }
     return el.parentElement || el;
+  }
+
+  /* ── Un comentario, su hilo y «el comentario del clic» (v2.11.0) ─────────
+     DOM real de Studio, mirado el 23/12/2026: cada comentario (el que abre el
+     hilo y cada respuesta) es un <ytcp-comment comment-id> con su autor
+     (a#name), su fecha (#metadata), su texto (#content-text), su «Responder»,
+     su ⋮ (#action-menu-button) y su caja (#reply-dialog-container); todos los
+     del hilo cuelgan de un <ytcp-comment-thread>. La unidad con la que trabaja
+     la extension es el ytcp-comment; si no existe (DOM antiguo), el hilo.
+
+     Studio RECICLA las cajas al publicar y al llegar comentarios nuevos: la
+     caja del boton pulsado puede ser, segundos despues, el comentario de otra
+     persona. Por eso el comentario se captura en el clic (id, autor y texto) y
+     se comprueba antes de abrir la caja, al abrirla y justo antes de enviar. */
+  function unidadDe(el) {
+    return el?.closest?.("ytcp-comment") || findThreadRoot(el);
+  }
+
+  function hiloDe(row) {
+    return row?.closest?.("ytcp-comment-thread") || row;
+  }
+
+  // Los comentarios visibles del hilo de una fila, en orden: [{unit, el, texto, autor, canal}].
+  function comentariosDelHilo(row) {
+    const hilo = hiloDe(row);
+    if (!hilo) return [];
+    const reales = [...hilo.querySelectorAll("ytcp-comment")];
+    const lista = reales.length
+      ? reales.map((unit) => ({ unit, el: unit.querySelector(CT_SEL) }))
+      : [...hilo.querySelectorAll(CT_SEL)].filter((el) => !esNuestro(el)).map((el, _, todos) => {
+          let unit = el;
+          while (unit.parentElement && unit !== hilo && !todos.some((x) => x !== el && unit.parentElement.contains(x))) unit = unit.parentElement;
+          return { unit, el };
+        });
+    return lista.filter((x) => x.el && isVisible(x.el)).map(({ unit, el }) => {
+      const autor = autorDeFila(unit);
+      return { unit, el, texto: textWithEmoji(el) || txt(el), autor, canal: esCanal(autor) };
+    });
+  }
+
+  function posicionEnHilo(row, lista) {
+    const i = lista.findIndex((c) => c.unit === row);
+    return i >= 0 ? i : 0; // DOM antiguo: la fila es el hilo entero, o sea su primer comentario
+  }
+
+  function yaContestado(row) {
+    const lista = comentariosDelHilo(row);
+    return lista.slice(posicionEnHilo(row, lista) + 1).some((c) => c.canal);
+  }
+
+  function claveDe(autor, texto) {
+    return `${autor || ""}|${norm(texto)}`.slice(0, 300);
+  }
+
+  function objetivoDe(row) {
+    return { commentId: getCommentId(row), texto: extractCommentText(row) || "", autor: autorDeFila(row) };
+  }
+
+  function esObjetivo(row, o) {
+    if (!row?.isConnected || !o) return false;
+    const id = getCommentId(row);
+    if (o.commentId && id && o.commentId !== id) return false;
+    return norm(extractCommentText(row) || "") === norm(o.texto) && autorDeFila(row) === o.autor;
+  }
+
+  // La fila en la que esta AHORA el comentario del clic, o null si ya no se ve (o no se puede saber cual es).
+  function filaObjetivo(o, preferida) {
+    if (esObjetivo(preferida, o)) return preferida;
+    const filas = [...document.querySelectorAll("ytcp-comment, ytcp-comment-thread")]
+      .filter((f) => !(f.tagName === "YTCP-COMMENT-THREAD" && f.querySelector("ytcp-comment")) && isVisible(f) && esObjetivo(f, o));
+    return filas.length === 1 ? filas[0] : null;
+  }
+
+  function fechaDeFila(row) {
+    const meta = row?.querySelector?.("#metadata, [id*='published'], [class*='published']");
+    const m = /(hace\s+(?:un[oa]?|\d+)\s+[a-zñáéíóú]+|fa\s+\d+\s+\p{L}+|\d+\s+\w+\s+ago)/iu.exec(meta ? txt(meta) : "");
+    return m ? m[1].replace(/\s+/g, " ") : "";
+  }
+
+  // Lo que necesita la IA para saber a quien le habla el comentario: el que abre el hilo o el mencionado con @ (padre) y
+  // hasta 8 comentarios mas del hilo, en orden. Solo lo que se ve en pantalla.
+  function contextoDeFila(row, o) {
+    const lista = comentariosDelHilo(row);
+    const yo = posicionEnHilo(row, lista);
+    const ficha = (c) => ({ autor: c.autor, texto: c.texto.slice(0, 500), canal: c.canal });
+    let padre = null;
+    if (yo > 0) {
+      const mencion = (/^\s*(@[^\s,;:]+)/u.exec(o.texto) || [])[1];
+      const antes = lista.slice(0, yo);
+      padre = (mencion && [...antes].reverse().find((c) => c.autor && mencion.startsWith(c.autor))) || lista[0];
+    }
+    const hilo = lista.filter((c, i) => i !== yo && c !== padre && c.texto).slice(-8).map(ficha);
+    return { autor: o.autor, commentId: o.commentId || "", padre: padre ? ficha(padre) : null, hilo, fechaComentario: fechaDeFila(row) };
   }
 
   // Texto de un comentario INCLUYENDO los emoticonos. Studio no pinta los
@@ -593,7 +735,8 @@
   }
 
   function getCommentId(rowRoot) {
-    const el = rowRoot.querySelector("[comment-id]") || (rowRoot.hasAttribute?.("comment-id") ? rowRoot : null);
+    if (!rowRoot) return null;
+    const el = rowRoot.hasAttribute?.("comment-id") ? rowRoot : rowRoot.querySelector("[comment-id]");
     return el?.getAttribute("comment-id") || null;
   }
 
@@ -622,7 +765,8 @@
     "this max maximo respeto equipo trabajo trabajazo mucho muchisimo cada dia primero " +
     "primer first pin fijame crack top10 10 100 bestial brutalisimo bueno buenazo " +
     "curradisimo currado curro didactico claridad clarito sencillo facil entender " +
-    "gracias por todo grande sergi abogado cripto"
+    "gracias por todo grande sergi abogado cripto gracies merci moltes molt molta bo bona ben grac thx " +
+    "un saludo saludo hey buenos dias tardes noches"
   ).split(/\s+/));
 
   function esComentarioDeReaccion(text) {
@@ -637,29 +781,104 @@
     return tokens.every((t) => VOCAB_REACCION.has(t) || /^(j[aeiou]){2,}j?$/.test(t) || /^(xd|lol|wow|uff|olee?)$/.test(t));
   }
 
+  /* ── Elogios y saludos variados (v2.11.0) ────────────────────────────────
+     Sergi (22/12/2026): «Variar con tus fórmulas». Antes todo elogio llevaba
+     el mismo 🤙. Son formulas suyas de verdad; nunca se repite la ultima usada
+     ni la ultima de ese video. «emoji» = el emoticono configurado en el popup.
+     Para añadir una, a la lista. */
+  const FORMULAS = {
+    emoticonos: ["emoji", ":)"],
+    gracias: ["A ti! :)", "Gracias a ti! :)", "Muchas gracias a ti!", "emoji"],
+    saludo: ["Un saludo! :)", "Saludos! :)", "Abrazo! :)"],
+    elogio: ["Muchas gracias! :)", "Gracias! :)", "Me alegro que te haya gustado!", "Gracias por el apoyo :)", "emoji"],
+    ingles: ["Thanks! :)", "emoji"],
+    catalan: ["Gràcies! :)", "emoji"],
+  };
+
+  function tipoDeReaccion(texto) {
+    const p = String(texto || "").replace(REACCION_EMOJI_RE, " ").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    const hay = (re) => re.test(` ${p.replace(/[^a-z0-9]+/g, " ")} `);
+    if (!/[a-z0-9]/.test(p)) return "emoticonos";
+    if (hay(/ (gracies|merci|molt|moltes|molta) /)) return "catalan";
+    if (hay(/ (thanks|thank|thx|great|awesome|amazing|love|nice|good) /) && !hay(/ (gracias|muy|buen|bueno|sigue|que) /)) return "ingles";
+    if (hay(/ (gracias+|grac|agradecid[oa]) /)) return "gracias";
+    if (hay(/ (hola|saludos?|abrazos?|buenas|buenos dias) /) && !hay(/ (video|top|crack|grande|genial|excelente|bueno|buen) /)) return "saludo";
+    return "elogio";
+  }
+
+  async function formulaPara(texto, videoId) {
+    const emoji = String(state.cfg.emojiReplyText || "").trim() || DEFAULTS.emojiReplyText;
+    const opciones = FORMULAS[tipoDeReaccion(texto)].map((f) => (f === "emoji" ? emoji : f));
+    const { yraFormulas } = await leerLocal({ yraFormulas: { porVideo: {}, ultima: "", n: 0 } });
+    const mem = { porVideo: {}, ultima: "", n: 0, ...(yraFormulas || {}) };
+    const giro = opciones.map((_, i) => opciones[(mem.n + i) % opciones.length]);
+    const elegida = giro.find((f) => f !== mem.ultima && f !== mem.porVideo[videoId || "-"]) || giro.find((f) => f !== mem.ultima) || giro[0];
+    return { formula: elegida, recordar: () => {
+      mem.porVideo[videoId || "-"] = elegida;
+      const ids = Object.keys(mem.porVideo);
+      if (ids.length > 200) for (const id of ids.slice(0, ids.length - 200)) delete mem.porVideo[id];
+      mem.ultima = elegida;
+      mem.n = (Number(mem.n) || 0) + 1;
+      guardarLocal({ yraFormulas: mem });
+    } };
+  }
+
+  /* ── «⏭ No respondido» (v2.11.0) ─────────────────────────────────────────
+     Sergi (22/12/2026): «Sí, y si duda no contesta». Si la IA no tiene claro a
+     quien le habla el comentario, no se publica nada: la fila se marca y queda
+     en yraSaltados para la lista del final de la ronda. */
+  function guardarSaltado(o, motivo) {
+    state.saltados[claveDe(o.autor, o.texto)] = { autor: o.autor, texto: norm(o.texto).slice(0, 160), motivo: String(motivo || "").slice(0, 140), fecha: new Date().toISOString() };
+    const claves = Object.keys(state.saltados);
+    if (claves.length > 300) for (const k of claves.slice(0, claves.length - 300)) delete state.saltados[k];
+    guardarLocal({ yraSaltados: state.saltados });
+    pintarEstado();
+  }
+
+  function olvidarSaltado(o) {
+    const k = claveDe(o.autor, o.texto);
+    if (!state.saltados[k]) return;
+    delete state.saltados[k];
+    guardarLocal({ yraSaltados: state.saltados });
+    pintarEstado();
+  }
+
   /* ==========================================================================
      4. FLUJO PRINCIPAL  —  un clic
      ========================================================================== */
 
   async function runFlow(btn, rowRootAtInject, openerAtInject) {
-    if (state.busy) {
+    // El comentario del clic se captura AHORA, antes de esperar nada: es el que Sergi (o la ronda) tenia delante.
+    let row = btn.isConnected ? unidadDe(btn) : rowRootAtInject;
+    const objetivo = objetivoDe(row);
+
+    if (state.enCola || (state.busy && !state.ocultando)) {
       toast("Hay una respuesta en curso. Espera a que termine.", "warn");
       return;
     }
-    state.busy = true;
     const setLabel = (s) => { btn.textContent = s; };
-    const done = () => { releaseBusy(); btn.disabled = false; setLabel(LABEL_IDLE); };
-
-    let row = rowRootAtInject;
+    btn.disabled = true;
+    if (state.busy) {
+      // La limpieza esta ocultando comentarios (menus abiertos): se le pide que pare y se espera.
+      state.enCola = true;
+      setLabel("Espera…");
+      await waitFor(() => !state.busy, { timeout: 30000, interval: 150 });
+      state.enCola = false;
+      if (state.busy) {
+        btn.disabled = false;
+        setLabel(LABEL_IDLE);
+        toast("La limpieza de comentarios no ha terminado. Vuelve a pulsar.", "warn");
+        return;
+      }
+    }
+    state.busy = true;
+    const done = () => { releaseBusy(); btn.disabled = false; setLabel(LABEL_IDLE); try { repasarBotones(); } catch { /* nada */ } };
 
     try {
-      btn.disabled = true;
       setLabel("Leyendo…");
-
-      row = liveRow(btn, rowRootAtInject);
-      const commentId = getCommentId(row);
-      const commentText = extractCommentText(row);
+      const commentText = objetivo.texto;
       if (!commentText) return abortFlow(row, "No se ha podido leer el texto del comentario.");
+      if (esPropio(objetivo.autor)) return abortFlow(row, "Este comentario es tuyo: no se contesta.");
 
       state.cfg = await getSettings();
       // No se pide la key real aqui (ver DEFAULTS: apiKey no esta incluida
@@ -687,63 +906,68 @@
         }
       }
 
-      /* ---- Comentario de reaccion: se responde con un emoticono -----------
+      row = filaObjetivo(objetivo, row);
+      if (!row) return abortFlow(null, MSG_MOVIDA);
+
+      /* ---- Contexto del video y del hilo ---------------------------------- */
+      const { videoId, title: videoTitle, description: videoDescription, source: videoSource } = getVideoInfo(row);
+      const contexto = contextoDeFila(row, objetivo);
+      const ficha = { comentario: commentText, autor: objetivo.autor, video_id: videoId, video_titulo: videoTitle,
+        respondido_a: objetivo.commentId || "" };
+
+      /* ---- Comentario de reaccion: se responde con una formula corta ------
          Un «top!», «👏👏👏» o «grande Sergi» no pide una respuesta
          argumentada. Pedirsela al modelo produce texto inventado sobre el
          video (caso real: a un «top!» se le contesto un parrafo sobre
-         Ledger). Se contesta con el emoticono configurado, sin transcripcion
-         ni API: interaccion rapida y proporcionada. El modo revision y la
-         cuenta atras se respetan igual que con cualquier otra respuesta. */
+         Ledger). Se contesta con una formula de Sergi, sin transcripcion
+         ni API. El modo revision y la cuenta atras se respetan igual. */
       if (state.cfg.emojiReply !== false && esComentarioDeReaccion(commentText)) {
-        const emoji = String(state.cfg.emojiReplyText || "").trim() || DEFAULTS.emojiReplyText;
-        log("Comentario de reaccion: se responde con emoticono", { commentId, commentText, emoji });
-        const metaReaccion = { videoTitle: null, transcript: { ok: false }, commentId, reaccion: true };
+        const { formula, recordar } = await formulaPara(commentText, videoId);
+        log("Comentario de reaccion: se responde con una formula", { commentId: objetivo.commentId, commentText, formula });
+        const metaReaccion = { videoTitle, transcript: { ok: false }, objetivo, ficha, reaccion: true };
         if (state.cfg.mode !== "auto") {
-          showPanel(row, btn, emoji, { ...metaReaccion, reasons: ["modo revision activado"] });
+          showPanel(row, btn, formula, { ...metaReaccion, reasons: ["modo revision activado"] });
           return;
         }
-        const resEmoji = await publish(btn, row, openerAtInject, emoji, setLabel);
-        if (!resEmoji.ok) {
-          showPanel(row, btn, emoji, { ...metaReaccion, reasons: [resEmoji.error] });
-          return;
-        }
-        toast("Respuesta publicada (emoticono).", "ok");
-        if (state.cfg.likeOnPublish) likeComment(liveRow(btn, row, commentId));
+        const resF = await publish(btn, row, openerAtInject, formula, setLabel, objetivo);
+        if (!resF.ok) return sinPublicar(resF, row, btn, formula, metaReaccion);
+        recordar();
+        toast("Respuesta publicada.", "ok");
+        guardarRespuesta({ ...ficha, respuesta_ia: formula, respuesta_final: formula, tipo: "ia" });
+        olvidarSaltado(objetivo);
+        if (state.cfg.likeOnPublish) likeComment(filaObjetivo(objetivo, resF.row));
         return;
       }
 
-      /* ---- Contexto del video ------------------------------------------- */
-      const { videoId, title: videoTitle, description: videoDescription, source: videoSource } = getVideoInfo(row);
-
       setLabel("Transcripcion…");
       const tr = videoId
-        ? await send({ type: "FETCH_TRANSCRIPT", payload: { videoId } }, 20000)
+        ? await send({ type: "FETCH_TRANSCRIPT", payload: { videoId } }, 45000)   // motor (hasta 25 s) + navegador (12 s)
         : { ok: false, reason: videoSource === "ambiguo"
             ? "no se ha podido identificar el video de esta fila sin ambiguedad"
             : "no se ha podido identificar el video de esta fila" };
 
-      log("Contexto", { videoId, videoSource, commentId, videoTitle, transcript: tr.ok ? `${tr.text.length} car. (${tr.source})` : `NO — ${tr.reason}` });
+      log("Contexto", { videoId, videoSource, commentId: objetivo.commentId, autor: objetivo.autor, hilo: contexto.hilo.length, videoTitle,
+        transcript: tr.ok ? `${tr.text.length} car. (${tr.source})` : `NO — ${tr.reason}` });
 
       /* ---- Generacion ---------------------------------------------------- */
+      const payload = { commentText, videoId, videoTitle, videoDescription, transcript: tr.ok ? tr.text : null, ...contexto };
+      const generar = (extra = {}) => send({ type: "GENERATE_REPLY", payload: { ...payload, ...extra } }, GEN_REPLY_TIMEOUT_MS);
+      const saltar = (motivo) => {
+        log("No se contesta:", motivo);
+        guardarSaltado(objetivo, motivo);
+        toast(`⏭ No respondido (${objetivo.autor || "espectador"}): ${motivo}`, "warn");
+      };
       setLabel("Generando…");
-      const gen = await send({
-        type: "GENERATE_REPLY",
-        payload: {
-          commentText,
-          videoTitle,
-          videoDescription,
-          transcript: tr.ok ? tr.text : null,
-        },
-      }, GEN_REPLY_TIMEOUT_MS);
-
-      row = liveRow(btn, row, commentId);
-
+      const gen = await generar();
       if (!gen || !gen.ok) {
-        return abortFlow(row, gen?.error || "Error de conexion con la API.");
+        return abortFlow(filaObjetivo(objetivo, row), gen?.error || "Error de conexion con la API.");
       }
+      if (gen.saltar) return saltar(gen.motivo);
 
       /* ---- Salvaguarda 2: control de calidad del texto generado ---------- */
-      let vet = vetReply(gen.reply, commentText);
+      const fuentes = [commentText, tr.ok ? tr.text : "", contexto.padre?.texto || "", ...contexto.hilo.map((h) => h.texto)].join("\n");
+      const vetar = (t) => vetReply(t, commentText, fuentes);
+      let vet = vetar(gen.reply);
 
       /* Reintento automatico cuando el modelo repite literalmente fragmentos
          del prompt (encabezados como "COMENTARIO A RESPONDER"). No es un
@@ -756,21 +980,24 @@
       for (let intento = 1; vet.issues.includes("fuga del prompt") && intento <= MAX_INTENTOS_FUGA; intento++) {
         log(`Fuga de prompt detectada; regenerando sin fuga (${intento}/${MAX_INTENTOS_FUGA})`);
         setLabel(`Regenerando (${intento})…`);
-        const genFix = await send({
-          type: "GENERATE_REPLY",
-          payload: {
-            commentText,
-            videoTitle,
-            videoDescription,
-            transcript: tr.ok ? tr.text : null,
-            evitarFuga: true,
-          },
-        }, GEN_REPLY_TIMEOUT_MS);
+        const genFix = await generar({ evitarFuga: true });
         if (!genFix || !genFix.ok) break; // sin regeneracion posible: se sigue con la ultima version valida
-        vet = vetReply(genFix.reply, commentText);
+        if (genFix.saltar) return saltar(genFix.motivo);
+        vet = vetar(genFix.reply);
       }
 
-      if (vet.fatal) return abortFlow(row, `Respuesta descartada: ${vet.issues.join("; ")}.`);
+      /* «Solo prudente» (decision de Sergi del 22/12/2026): un articulo, un porcentaje o un «en tu caso» que no salga del
+         video ni del hilo se lo ha inventado la IA. Un intento mas sin ese dato y, si insiste, no se contesta. */
+      if (vet.sinFuente.length) {
+        log("Datos que no salen del video:", vet.sinFuente);
+        setLabel("Regenerando…");
+        const genDato = await generar({ evitarDatos: vet.sinFuente });
+        if (genDato?.ok && genDato.saltar) return saltar(genDato.motivo);
+        if (genDato?.ok) vet = vetar(genDato.reply);
+        if (vet.sinFuente.length) return saltar(`la IA daba datos que no salen del vídeo (${vet.sinFuente.join(", ")})`);
+      }
+
+      if (vet.fatal) return abortFlow(filaObjetivo(objetivo, row), `Respuesta descartada: ${vet.issues.join("; ")}.`);
 
       /* Reintento automatico de acortado. Antes, exceder el tope de longitud
          interrumpia siempre con el panel de revision a la primera, pidiendo
@@ -782,61 +1009,61 @@
       const SOLO_LONGITUD = /muy larga|desproporcionada/;
       const esSoloLongitud = (issues) => issues.length > 0 && issues.every((i) => SOLO_LONGITUD.test(i));
       const MAX_INTENTOS_ACORTAR = 2;
-      const topeLongitud = Math.min(Math.max(commentText.trim().length * 2, 200), 2000);
 
       for (let intento = 1; esSoloLongitud(vet.issues) && intento <= MAX_INTENTOS_ACORTAR; intento++) {
         log(`Respuesta demasiado larga (${vet.text.length} car.); reintentando mas breve (${intento}/${MAX_INTENTOS_ACORTAR})`);
         setLabel(`Acortando (${intento})…`);
-        const gen2 = await send({
-          type: "GENERATE_REPLY",
-          payload: {
-            commentText,
-            videoTitle,
-            videoDescription,
-            transcript: tr.ok ? tr.text : null,
-            acortar: { prevLength: vet.text.length, maxAllowed: topeLongitud },
-          },
-        }, GEN_REPLY_TIMEOUT_MS);
+        const gen2 = await generar({ acortar: { prevLength: vet.text.length, maxAllowed: topeDeLongitud(commentText) } });
         if (!gen2 || !gen2.ok) break; // sin regeneracion posible: se sigue con la ultima version valida
-        const vet2 = vetReply(gen2.reply, commentText);
-        if (vet2.fatal) return abortFlow(row, `Respuesta descartada: ${vet2.issues.join("; ")}.`);
+        if (gen2.saltar) return saltar(gen2.motivo);
+        const vet2 = vetar(gen2.reply);
+        if (vet2.fatal) return abortFlow(filaObjetivo(objetivo, row), `Respuesta descartada: ${vet2.issues.join("; ")}.`);
         vet = vet2;
       }
+      if (vet.sinFuente.length) return saltar(`la IA daba datos que no salen del vídeo (${vet.sinFuente.join(", ")})`);
 
       const reasons = [];
       if (state.cfg.mode !== "auto") reasons.push("modo revision activado");
       if (vet.issues.length) reasons.push(vet.issues.join("; "));
       if (state.cfg.requireTranscript && !tr.ok) reasons.push(`sin transcripcion (${tr.reason})`);
 
+      const meta = { videoTitle, transcript: tr, objetivo, ficha, payload, fuentes };
+      row = filaObjetivo(objetivo, row);
       if (reasons.length) {
         log("No se autopublica:", reasons);
-        showPanel(row, btn, vet.text, { videoTitle, transcript: tr, reasons, commentId });
+        showPanel(row || hiloDe(btn) || document.body, btn, vet.text, { ...meta, reasons });
         return;
       }
 
       /* ---- Automatizacion verificada ------------------------------------- */
-      const res = await publish(btn, row, openerAtInject, vet.text, setLabel);
-      if (!res.ok) {
-        showPanel(row, btn, vet.text, { videoTitle, transcript: tr, reasons: [res.error], commentId });
-        return;
-      }
+      const res = await publish(btn, row, openerAtInject, vet.text, setLabel, objetivo);
+      if (!res.ok) return sinPublicar(res, row, btn, vet.text, meta);
       toast("Respuesta publicada.", "ok");
-      guardarRespuesta({ comentario: commentText, autor: autorDeFila(row), video_id: videoId, video_titulo: videoTitle,
-        respuesta_ia: vet.text, respuesta_final: vet.text, tipo: "ia" });
-      if (state.cfg.likeOnPublish) likeComment(liveRow(btn, row, commentId));
+      guardarRespuesta({ ...ficha, respuesta_ia: vet.text, respuesta_final: vet.text, tipo: "ia" });
+      olvidarSaltado(objetivo);
+      if (state.cfg.likeOnPublish) likeComment(filaObjetivo(objetivo, res.row));
     } catch (err) {
       warn(err);
       abortFlow(row, `Error inesperado: ${err.message}`);
     } finally {
       done();
-      // Limpieza automatica de estafas y hate (v2.5.0): despues de cada «Responder con IA».
-      setTimeout(() => { limpiezaAutomatica(); }, 200);
+      // Limpieza automatica de estafas y hate (v2.5.0): despues de cada «Responder con IA», si no hay un panel abierto ni
+      // nadie escribiendo (v2.11.0: antes corria tambien con el panel de revision delante).
+      setTimeout(() => { if (puedeLimpiarSolo()) limpiezaAutomatica(); }, 200);
     }
+  }
+
+  // publish() ha dicho que no. Segun el motivo: la lista se ha movido o no se sabe si ha salido → solo aviso (un panel con
+  // «Publicar» ahi es como se publicaba dos veces, o en el comentario de otro); lo demas → panel con el texto.
+  function sinPublicar(res, row, btn, texto, meta) {
+    if (res.movida || res.incierto) return abortFlow(filaObjetivo(meta.objetivo, row), res.error);
+    showPanel(filaObjetivo(meta.objetivo, row) || row || document.body, btn, texto, { ...meta, reasons: [res.error] });
+    return res;
   }
 
   function abortFlow(row, message) {
     warn("ABORTADO —", message);
-    inlineMessage(row, message, "error");
+    if (row?.isConnected) inlineMessage(row, message, "error");
     toast(message, "err");
     return { ok: false, error: message };
   }
@@ -852,10 +1079,10 @@
     try { return await publishInner(...args); } finally { state.publicando = false; }
   }
 
-  async function publishInner(btn, row, openerAtInject, text, setLabel) {
-    if (!row || !row.isConnected) {
-      return { ok: false, error: "YouTube ha recargado la lista de comentarios. Vuelve a pulsar el boton de la fila." };
-    }
+  async function publishInner(btn, row, openerAtInject, text, setLabel, objetivo) {
+    await esperarCalma(300, 2500); // que la lista deje de moverse antes de tocar nada
+    row = filaObjetivo(objetivo, row);
+    if (!row) return { ok: false, movida: true, error: MSG_MOVIDA };
     log("Publicando en fila", row.tagName, "· texto de", text.length, "caracteres");
 
     /* ---- Paso 1: conseguir el campo de respuesta de ESTA fila ------------ */
@@ -872,7 +1099,8 @@
       return { ok: false, error: "Hay cuadros de respuesta abiertos en la pagina. Cierralos y vuelve a intentarlo." };
     } else {
       setLabel("Abriendo…");
-      opener = (openerAtInject && openerAtInject.isConnected && isVisible(openerAtInject))
+      // El «Responder» tiene que ser el de ESTE comentario: el que se guardo al poner el boton puede estar ahora en otro.
+      opener = (openerAtInject && row.contains(openerAtInject) && isVisible(openerAtInject))
         ? openerAtInject
         : findOpenReplyButton(row);
 
@@ -895,11 +1123,9 @@
         // Varios contenteditable dentro de la caja es normal en Studio (el de
         // texto y el de menciones). La v2.1.0 devolvia null en ese caso y se
         // quedaba esperando para siempre; ahora elegimos el bueno.
-        if (dentro.length) return pickBestField(dentro);
-        // Si el campo se renderiza fuera del hilo, solo lo aceptamos cuando no
-        // habia ninguno abierto antes: asi no podemos escribir en otra fila.
-        if (before.size === 0) return pickBestField(nuevos);
-        return null;
+        // Solo vale un campo DENTRO de este comentario (v2.11.0: antes se aceptaba
+        // uno de fuera si no habia ninguno abierto).
+        return dentro.length ? pickBestField(dentro) : null;
       }, { timeout: 8000, interval: 120 });
 
       if (!field) {
@@ -919,6 +1145,7 @@
       }
     }
     log("Campo identificado", field);
+    if (!esObjetivo(row, objetivo)) { await cancelarCaja(field); return { ok: false, movida: true, error: MSG_MOVIDA }; }
 
     /* ---- Paso 3: localizar el boton de enviar y su estado PREVIO ---------
        Guardar si ya estaba habilitado antes de escribir es lo que permite
@@ -979,7 +1206,11 @@
     // fantasma, y el chequeo de "desaparecido" de abajo lo daria por bueno
     // sin haberse enviado nada.
     if (!row.isConnected || !field.isConnected) {
-      return { ok: false, error: "La pagina ha cambiado justo antes de enviar. No se ha publicado." };
+      return { ok: false, movida: true, error: "La pagina ha cambiado justo antes de enviar. No se ha publicado." };
+    }
+    if (!esObjetivo(row, objetivo) || !row.contains(field)) {
+      await cancelarCaja(field);
+      return { ok: false, movida: true, error: MSG_MOVIDA };
     }
     if (isDisabled(submit)) {
       return { ok: false, error: "El boton de enviar se ha deshabilitado antes de pulsarlo. No se ha publicado." };
@@ -996,6 +1227,8 @@
     if (!contentMatches(field, text)) {
       return { ok: false, error: "El contenido del cuadro ha cambiado durante la cuenta atras. No se ha publicado." };
     }
+    const misRespuestas = () => comentariosDelHilo(row).filter((c) => c.canal && norm(c.texto) === norm(text)).length;
+    const antes = misRespuestas();
     realClick(submit);
 
     /* La confirmacion exige DOS señales, no una (hipotesis H1 del traspaso:
@@ -1006,16 +1239,30 @@
        sin haber publicado nada. Exigir tambien que el boton de enviar se
        haya deshabilitado, desconectado u ocultado descarta ese falso
        positivo salvo que ambas señales cambien exactamente a la vez.      */
-    const sent = await waitFor(() => {
+    const enviado = () => {
       const fieldGone = !field.isConnected || !isVisible(field) || norm(fieldText(field)) === "";
       const submitGone = !submit.isConnected || !isVisible(submit) || isDisabled(submit);
-      return fieldGone && submitGone ? true : null;
-    }, { timeout: 6000, interval: 150 });
+      return (fieldGone && submitGone) || (row.isConnected && misRespuestas() > antes) ? true : null;
+    };
+    // Studio saturado puede tardar mas de 6 s en cerrar la caja (caso real de la auditoria: se daba por fallido, se
+    // ofrecia «Publicar» y la respuesta ya habia salido). Se sigue mirando hasta 30 s y, si no se sabe, se dice.
+    let sent = await waitFor(enviado, { timeout: 6000, interval: 150 });
+    if (!sent) { setLabel("Confirmando…"); sent = await waitFor(enviado, { timeout: CONFIRMAR_MS, interval: 250 }); }
+    if (!sent) return { ok: false, incierto: true, error: MSG_INCIERTO };
+    return { ok: true, row };
+  }
 
-    if (!sent) {
-      return { ok: false, error: "Se ha pulsado enviar pero el cuadro sigue abierto. Comprueba si se ha publicado." };
-    }
-    return { ok: true };
+  // Cierra sin enviar una caja que ha abierto la extension.
+  async function cancelarCaja(field) {
+    try {
+      let n = field?.parentElement;
+      for (let i = 0; i < 10 && n; i++, n = n.parentElement) {
+        const c = [...n.querySelectorAll("ytcp-button, button")].find((b) => !esNuestro(b) && isVisible(b) && CANCEL_TEXTS.includes(txt(b).toLowerCase()));
+        if (c) { realClick(c); break; }
+        if (n.matches("ytcp-comment, ytcp-comment-thread")) break;
+      }
+      await sleep(250);
+    } catch (e) { warn("cancelar caja:", e.message); }
   }
 
   /* ==========================================================================
@@ -1076,14 +1323,16 @@
   function visibleFields(root = document) {
     const out = new Set();
     root.querySelectorAll(FIELD_SELECTOR).forEach((f) => {
-      if (isVisible(f) && !esNuestro(f)) out.add(f);
+      // Solo cajas DENTRO de un comentario: la de «Añade un comentario» de la pagina de un video no es una respuesta y
+      // contarla dejaba la extension bloqueada (v2.11.0).
+      if (f.closest(EN_HILO) && isVisible(f) && !esNuestro(f)) out.add(f);
     });
     return [...out];
   }
 
   // Cualquier elemento de la propia extension queda fuera de las busquedas.
   function esNuestro(el) {
-    return !!el.closest?.(".yra2-panel, .yra2-countdown, .yra2-toast, .yra2-scam-tag") || el.classList?.contains(BTN_CLASS);
+    return !!el.closest?.(".yra2-panel, .yra2-countdown, .yra2-toast, .yra2-scam-tag, .yra2-saltado, #yra2-estado") || el.classList?.contains(BTN_CLASS);
   }
 
   // El campo real de Studio (confirmado con diagnostico-dom.js) es un
@@ -1140,15 +1389,8 @@
       });
       return cands[0] || null;
     };
-    const inside = search(scope);
-    if (inside) return inside;
-    let a = scope.parentElement;
-    for (let i = 0; i < 5 && a; i++) {
-      const f = search(a);
-      if (f) return f;
-      a = a.parentElement;
-    }
-    return null;
+    // Nunca se sale de la fila: subiendo por los ancestros se acababa pulsando el «Responder» de OTRO comentario.
+    return search(scope);
   }
 
   // Busca el boton de enviar dentro de un contenedor concreto. OPEN_TEXTS y
@@ -1328,9 +1570,7 @@
     const got = norm(fieldText(field));
     const want = norm(text);
     if (!got) return false;
-    if (got === want) return true;
-    const head = want.slice(0, Math.min(40, want.length));
-    return got.startsWith(head) && got.length >= want.length * 0.9;
+    return got === want; // identico: con el 90 % valia un texto cortado
   }
 
   function isDisabled(el) {
@@ -1357,28 +1597,29 @@
     return true;
   }
 
-  function liveRow(btn, fallback, commentId) {
-    if (btn?.isConnected) {
-      for (const tag of THREAD_TAGS) {
-        const m = btn.closest(tag);
-        if (m) return m;
-      }
-    }
-    // Angular reemplaza nodos enteros al repintar. El comment-id es el unico
-    // ancla que sobrevive a eso, asi que reanclamos por el.
-    if (commentId) {
-      const el = document.querySelector(`[comment-id="${CSS.escape(commentId)}"]`);
-      if (el) return findThreadRoot(el);
-    }
-    if (fallback?.isConnected) return fallback;
-    return btn?.parentElement || fallback;
-  }
-
   /* ==========================================================================
      7. CONTROL DE CALIDAD DEL TEXTO GENERADO
      ========================================================================== */
 
-  function vetReply(raw, commentText) {
+  function topeDeLongitud(commentText) {
+    return Math.min(Math.max(String(commentText || "").trim().length * 2, 200), 900); // el mismo que el del prompt
+  }
+
+  // Datos de aspecto «oficial» que no estan en ninguna fuente que la IA tuviera delante (video, comentario, hilo).
+  function datosSinFuente(t, fuentes) {
+    const f = String(fuentes || "").toLowerCase();
+    const numero = (n) => new RegExp(`(?<![\\d.,])${n.replace(/[.,]/g, "[.,]")}(?![\\d]|[.,]\\d)`).test(f);
+    const out = new Set();
+    for (const m of t.matchAll(/\bart(?:[ií]culos?|s?\.)\s*(\d+)/gi)) {
+      if (!new RegExp(`art\\p{L}*\\.?\\s*${m[1]}(?!\\d)`, "u").test(f)) out.add(m[0]);
+    }
+    for (const m of t.matchAll(/(\d+(?:[.,]\d+)?)\s*(?:%|por ciento)/gi)) if (!numero(m[1])) out.add(m[0]);
+    for (const m of t.matchAll(/\bV\d{4}-\d{2}\b/g)) if (!f.includes(m[0].toLowerCase())) out.add(m[0]);
+    if (/\ben tu caso\b/i.test(t)) out.add("en tu caso");
+    return [...out];
+  }
+
+  function vetReply(raw, commentText, fuentes = null) {
     let t = String(raw || "").trim();
     t = t.replace(/^```[a-z]*\s*/i, "").replace(/\s*```$/, "").trim();
     if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("«") && t.endsWith("»"))) {
@@ -1388,6 +1629,7 @@
     let fatal = false;
 
     if (!t || t.length < 2) { issues.push("respuesta vacia"); fatal = true; }
+    if (/NO[_ ]RESPONDER/.test(t)) { issues.push("la IA ha pedido no contestar"); fatal = true; }
     if (t.length > 2000) issues.push(`respuesta muy larga (${t.length} caracteres)`);
 
     // Tope duro de proporcion respecto al comentario (misma formula que la
@@ -1402,7 +1644,7 @@
     // igual que "respuesta muy larga".
     if (commentText) {
       const largoComentario = String(commentText).trim().length;
-      const topeDuro = Math.max(largoComentario * 2, 200);
+      const topeDuro = topeDeLongitud(commentText);
       if (largoComentario && t.length > topeDuro) {
         issues.push(`respuesta desproporcionada (${t.length} caracteres frente a ${largoComentario} del comentario)`);
       }
@@ -1421,7 +1663,7 @@
     ];
     for (const [re, label] of flags) if (re.test(t)) issues.push(label);
 
-    return { text: t, issues, fatal };
+    return { text: t, issues, fatal, sinFuente: fuentes === null ? [] : datosSinFuente(t, fuentes) };
   }
 
   /* ==========================================================================
@@ -1440,7 +1682,7 @@
     panel.className = "yra2-panel";
 
     const trBadge = meta.reaccion
-      ? `<span class="yra2-tag yra2-tag--ok">comentario de reaccion · emoticono</span>`
+      ? `<span class="yra2-tag yra2-tag--ok">elogio o saludo · respuesta corta</span>`
       : meta.transcript?.ok
         ? `<span class="yra2-tag yra2-tag--ok">transcripcion ${Math.round(meta.transcript.text.length / 1000)}k</span>`
         : `<span class="yra2-tag yra2-tag--warn">sin transcripcion</span>`;
@@ -1489,14 +1731,13 @@
         state.busy = true;
         e.target.disabled = true;
         e.target.textContent = "Publicando…";
-        const live = liveRow(btn, row, meta.commentId);
-        let publicado = ta.value;
+        const publicado = ta.value;
         const prev = Number(state.cfg.countdown);
         state.cfg.countdown = 0; // ya lo ha revisado el humano
         panel.querySelectorAll(".yra2-act").forEach((b) => { b.disabled = true; });
         let res;
         try {
-          res = await publish(btn, live, null, publicado = ta.value, () => {});
+          res = await publish(btn, filaObjetivo(meta.objetivo, row), null, publicado, () => {}, meta.objetivo);
         } catch (err) {
           res = { ok: false, error: `Error inesperado: ${err.message}` };
         } finally {
@@ -1508,13 +1749,13 @@
         if (res.ok) {
           panel.remove();
           toast("Respuesta publicada.", "ok");
-          if (!meta.reaccion) {
-            const info = getVideoInfo(live);
-            guardarRespuesta({ comentario: extractCommentText(live) || "", autor: autorDeFila(live), video_id: info.videoId,
-              video_titulo: info.title || meta.videoTitle, respuesta_ia: generado, respuesta_final: publicado,
-              tipo: norm(publicado) === norm(generado) ? "ia" : "editada" });
-          }
-          if (state.cfg.likeOnPublish) likeComment(liveRow(btn, live, meta.commentId));
+          guardarRespuesta({ ...meta.ficha, respuesta_ia: generado, respuesta_final: publicado,
+            tipo: norm(publicado) === norm(generado) ? "ia" : "editada" });
+          olvidarSaltado(meta.objetivo);
+          if (state.cfg.likeOnPublish) likeComment(filaObjetivo(meta.objetivo, res.row));
+        } else if (res.incierto) {
+          panel.remove(); // sin boton «Publicar» delante: puede que ya haya salido
+          toast(res.error, "err");
         } else {
           inlineMessage(panel, res.error, "error");
           toast(res.error, "err"); // tambien fuera del panel, por si se cierra
@@ -1535,18 +1776,16 @@
         panel.querySelectorAll(".yra2-act").forEach((b) => { b.disabled = true; });
         e.target.textContent = "Regenerando…";
         try {
-          const live = liveRow(btn, row, meta.commentId);
-          const commentTextRegen = extractCommentText(live);
-          const gen = await send({
-            type: "GENERATE_REPLY",
-            payload: {
-              commentText: commentTextRegen,
-              videoTitle: meta.videoTitle,
-              videoDescription: null,
-              transcript: meta.transcript?.ok ? meta.transcript.text : null,
-            },
-          }, GEN_REPLY_TIMEOUT_MS);
-          if (gen?.ok) { ta.value = generado = vetReply(gen.reply, commentTextRegen).text; updateCount(); }
+          const texto = meta.objetivo.texto;
+          const payload = meta.payload || { commentText: texto, videoTitle: meta.videoTitle, transcript: null, autor: meta.objetivo.autor };
+          const gen = await send({ type: "GENERATE_REPLY", payload }, GEN_REPLY_TIMEOUT_MS);
+          if (gen?.ok && gen.saltar) inlineMessage(panel, `La IA prefiere no contestar: ${gen.motivo}`, "error");
+          else if (gen?.ok) {
+            const v = vetReply(gen.reply, texto, meta.fuentes ?? null);
+            ta.value = generado = v.text;
+            updateCount();
+            if (v.sinFuente.length) inlineMessage(panel, `Ojo, no sale del vídeo: ${v.sinFuente.join(", ")}`, "error");
+          }
           else inlineMessage(panel, gen?.error || "Error al regenerar.", "error");
         } finally {
           releaseBusy();
@@ -1708,6 +1947,16 @@
     });
   }
 
+  function leerLocal(defecto) {
+    return new Promise((resolve) => {
+      try { chrome.storage.local.get(defecto, (v) => resolve({ ...defecto, ...(v || {}) })); } catch { resolve({ ...defecto }); }
+    });
+  }
+
+  function guardarLocal(o) {
+    try { chrome.storage.local.set(o); } catch { /* extension recargada: se pierde solo este apunte */ }
+  }
+
   function escapeHtml(s) {
     return String(s)
       .replace(/&/g, "&amp;")
@@ -1753,6 +2002,10 @@
   function esPropio(autor) {
     const a = limpiarAutor(autor);
     return AUTOR_PROPIO.some((p) => p.normalize("NFC") === a);
+  }
+  // Solo @Sergi_Andrés: una respuesta de ACADI no cuenta como «ya contestado por el canal».
+  function esCanal(autor) {
+    return limpiarAutor(autor) === AUTOR_PROPIO[0].normalize("NFC");
   }
   function esqueletoAutor(autor) {
     return limpiarAutor(autor).toLowerCase().normalize("NFD").replace(/\p{M}/gu, "")
@@ -1830,11 +2083,13 @@
     return out;
   }
 
-  // Hilos con 3 o mas cuentas distintas citando el mismo nombre propio: todo el
-  // hilo es sospechoso, incluido el comentario cebo que lo abre (a solas parece
-  // inocuo: «This isn't a trade. Bitensity is a position.»).
-  function scamEnjambre(units) {
-    const out = new Map();
+  // Enjambre: 3 o mas cuentas distintas del mismo hilo citando el mismo nombre propio. Por si solo NO dice nada
+  // (auditoria del 22/12/2026: tres personas que empezaban con «Pues…» o que hablaban de «Trump» acabaron ocultas,
+  // 36 espectadores reales): hace falta que al menos uno de los que lo citan tenga ya una señal de estafa (reglas o
+  // Claude), y solo cuentan los que citan el nombre, nunca el hilo entero. Devuelve { ids: Map(id → motivo), nombres }.
+  function scamEnjambre(units, conSenal) {
+    const ids = new Map();
+    const nombres = new Set();
     const hilos = new Map();
     for (const u of units) {
       if (!hilos.has(u.hilo)) hilos.set(u.hilo, []);
@@ -1844,18 +2099,55 @@
       const citas = new Map();
       for (const u of grupo) {
         for (const n of scamNombres(u.texto)) {
-          if (!citas.has(n)) citas.set(n, new Set());
-          citas.get(n).add(u.autor || u.id);
+          if (!citas.has(n)) citas.set(n, []);
+          citas.get(n).push(u);
         }
       }
-      for (const [n, autores] of citas) {
-        if (autores.size >= 3) {
-          for (const u of grupo) out.set(u.id, `enjambre: ${autores.size} cuentas citan a «${n}»`);
-          break;
-        }
+      for (const [n, quienes] of citas) {
+        const cuentas = new Set(quienes.map((u) => u.autor || u.id)).size;
+        if (cuentas < 3 || !marcaValida(n) || !quienes.some((u) => conSenal.has(u.id))) continue;
+        if (!quienes.some((u) => citadoDentro(u.texto, n))) continue;
+        nombres.add(n);
+        for (const u of quienes) if (!ids.has(u.id)) ids.set(u.id, `enjambre: ${cuentas} cuentas citan a «${n}»`);
       }
     }
-    return out;
+    return { ids, nombres };
+  }
+
+  // El nombre sale alguna vez SIN abrir frase (al principio de una frase cualquier palabra lleva mayuscula).
+  function citadoDentro(texto, nombre) {
+    const t = String(texto || "");
+    for (let i = t.indexOf(nombre); i >= 0; i = t.indexOf(nombre, i + 1)) {
+      const antes = t.slice(0, i).replace(/[\s"'«“¿¡(]+$/u, "");
+      if (antes && !/[.!?…:\n]$/.test(antes) && !/\n\s*$/.test(t.slice(0, i))) return true;
+    }
+    return false;
+  }
+
+  // Palabras que nunca pueden ser la «marca» de una estafa: corrientes, nombres de pila, personajes publicos y productos
+  // conocidos. Una marca oculta a TODO el que la nombre, en cualquier video.
+  const NO_MARCA = new Set((
+    "pues una uno unos unas los las con sin segun según aunque tambien también entonces ahora solo sólo siempre nunca creo claro bueno mira " +
+    "cuando donde quien porque todo todos toda todas nada algo alguien hoy ayer mañana esto eso ese esa este esta aqui aquí alli allí yo tu tú " +
+    "el él ella ellos nosotros usted ustedes si sí no ya que qué como cómo cual cuál cuanto cuánto grande enhorabuena felicidades video vídeo canal " +
+    "banco bancos gobierno estado estados hacienda impuestos dinero euro euros dolar dólar fiat efectivo wallet wallets exchange token tokens " +
+    "proyecto preventa moneda monedas cripto criptos criptomonedas crypto asesor asesora mentor broker trader experto plataforma empresa " +
+    "españa andorra suiza portugal europa argentina mexico méxico venezuela uruguay chile colombia dubai dubái panama panamá paraguay china rusia " +
+    "madrid barcelona usa eeuu estados unidos union europea unión europea banco central " +
+    "sergi andres andrés sergio david paul daniel gabriel jose josé juan maria maría pedro luis carlos antonio manuel javier miguel angel ángel ana " +
+    "laura marta pablo jorge alberto fernando francisco rafael ramon ramón raul raúl ivan iván alex marc helena elena victor víctor oscar óscar " +
+    "john james michael robert william mark peter thomas george steve anna sarah lisa emma " +
+    "trump biden sanchez sánchez montero lagarde lagarta milei maduro putin musk saylor powell satoshi nakamoto von der leyen ursula feijoo feijóo abascal " +
+    "ledger trezor tangem bitbox keystone coldcard jade safepal metamask rabby phantom exodus atomic trust binance coinbase kraken bybit bitget okx kucoin " +
+    "bitvavo bit2me bitpanda lbank mexc bingx revolut n26 wise bbva santander caixabank sabadell bankinter ing paypal visa mastercard meru kast stable " +
+    "myinvestor degiro etoro seqra sequra hotmart youtube google telegram whatsapp instagram abast acadi monero cardano polkadot litecoin dogecoin tether circle " +
+    "aave uniswap hyperliquid lido chainlink avalanche polygon ripple strategy blackrock"
+  ).split(" "));
+  function marcaValida(marca) {
+    const m = String(marca || "").trim().toLowerCase();
+    if (m.length < 4 || m.length > 30 || !/\p{L}{3}/u.test(m)) return false;
+    if (ACTIVOS_CONOCIDOS.test(m)) return false;
+    return !m.split(/\s+/).every((x) => NO_MARCA.has(x));
   }
 
   // Cada comentario visible (principal o respuesta) como unidad independiente:
@@ -1865,9 +2157,10 @@
       .filter((el, i, arr) => arr.indexOf(el) === i && !esNuestro(el) && isVisible(el));
     const units = [];
     textos.forEach((el, i) => {
-      let unit = el;
-      while (unit.parentElement && unit.parentElement !== document.body) {
+      let unit = el.closest("ytcp-comment") || el;
+      while (unit === el || unit.localName !== "ytcp-comment") {
         const p = unit.parentElement;
+        if (!p || p === document.body) break;
         const dentro = [...p.querySelectorAll(CT_SEL)].filter((x) => x !== el);
         if (dentro.length) break;
         unit = p;
@@ -1917,6 +2210,8 @@
   // vale tanto si el menu cuelga del comentario como de la barra de debajo,
   // y nunca coge el de otra respuesta del mismo hilo.
   function menuDe(u) {
+    const propio = u.el.closest("ytcp-comment")?.querySelector("#action-menu-button");
+    if (propio && isVisible(propio)) return propio;
     const scope = u.hilo || u.unit;
     const textos = [...scope.querySelectorAll(CT_SEL)].filter((t) => !esNuestro(t));
     const cands = [...scope.querySelectorAll(MENU_SEL)]
@@ -1930,25 +2225,36 @@
     return null;
   }
 
-  function cerrarMenus() {
+  // DOM real (23/12/2026): el menu ⋮ es un tp-yt-paper-dialog#action-menu-dialog. #main-menu es el menu lateral de Studio.
+  const MENUS_SEL = "#action-menu-dialog, tp-yt-iron-dropdown, tp-yt-paper-listbox, ytcp-text-menu, tp-yt-paper-dialog, [role='menu']";
+  const ITEMS_SEL = "tp-yt-paper-item, [role='menuitem'], [role='option']";
+
+  function menusAbiertos() {
+    return [...document.querySelectorAll(MENUS_SEL)].filter((m) => !m.closest("#main-menu") && !esNuestro(m) && isVisible(m)
+      && [...m.querySelectorAll(ITEMS_SEL)].some((x) => isVisible(x) && txt(x)));
+  }
+
+  async function cerrarMenus() {
+    if (!menusAbiertos().length) return;
     const ev = { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true, composed: true };
     try { (document.activeElement || document.body).dispatchEvent(new KeyboardEvent("keydown", ev)); } catch { /* nada */ }
-    try { document.body.dispatchEvent(new KeyboardEvent("keydown", ev)); } catch { /* nada */ }
+    if (await waitFor(() => !menusAbiertos().length, { timeout: 600, interval: 100 })) return;
+    const fondo = document.querySelector("tp-yt-iron-overlay-backdrop");
+    realClick(fondo && isVisible(fondo) ? fondo : document.body);
+    await waitFor(() => !menusAbiertos().length, { timeout: 600, interval: 100 });
   }
 
   function opcionOcultar() {
-    for (const el of document.querySelectorAll("tp-yt-paper-item, [role='menuitem'], [role='option'], ytcp-text-menu *, yt-formatted-string, span, div")) {
-      if (esNuestro(el) || !isVisible(el)) continue;
-      const t = txt(el);
-      if (!t || t.length > 40 || !OCULTAR_RE.test(t)) continue;
-      return el.closest("tp-yt-paper-item, [role='menuitem'], [role='option'], button") || el;
+    for (const m of menusAbiertos()) {
+      const it = [...m.querySelectorAll(ITEMS_SEL)].find((x) => isVisible(x) && txt(x).length <= 40 && OCULTAR_RE.test(txt(x)));
+      if (it) return it;
     }
     return null;
   }
 
   function botonConfirmar() {
     for (const d of document.querySelectorAll("tp-yt-paper-dialog, ytcp-dialog, ytcp-confirmation-dialog, [role='dialog'], [role='alertdialog']")) {
-      if (esNuestro(d) || !isVisible(d)) continue;
+      if (esNuestro(d) || !isVisible(d) || d.id === "action-menu-dialog" || d.querySelector(ITEMS_SEL)) continue;
       const b = [...d.querySelectorAll("ytcp-button, tp-yt-paper-button, button")]
         .find((x) => isVisible(x) && CONFIRMAR_RE.test(txt(x) || (x.getAttribute("aria-label") || "").trim()));
       if (b) return b;
@@ -1984,7 +2290,8 @@
       let t = null;
       const fin = () => { obs.disconnect(); clearTimeout(t); clearTimeout(tope); resolve(); };
       const obs = new MutationObserver((muts) => {
-        if (muts.every((m) => m.target?.closest?.(".yra2-toast, .yra2-scam-tag"))) return;
+        if (muts.every((m) => (m.target.closest ? m.target : m.target.parentElement)?.closest?.(".yra2-toast, .yra2-scam-tag, .yra2-saltado, .yra2-btn, #yra2-estado")
+          || (m.addedNodes?.length && [...m.addedNodes].every((n) => n.nodeType === 1 && esNuestro(n))))) return;
         clearTimeout(t); t = setTimeout(fin, ms);
       });
       obs.observe(document.body, { childList: true, subtree: true, characterData: true });
@@ -1993,20 +2300,50 @@
     });
   }
 
-  // ⋮ → «Ocultar del canal» (y la confirmacion, si Studio la pide).
-  async function ocultarDelCanal(u) {
+  // ⋮ → «Ocultar del canal» (y la confirmacion, si Studio la pide) y COMPROBAR que ha quedado oculto (v2.11.0: antes se
+  // apuntaba «oculto» con solo pulsar). `autorYaOculto`: Studio oculta a la persona, asi que a sus demas comentarios les
+  // desaparece la opcion o el menu entero; eso no es un error.
+  async function ocultarDelCanal(u, autorYaOculto = false) {
     if (!sigueIgual(u)) return { ok: false, reintentar: true, error: "el comentario ha cambiado de sitio" };
+    const conSuAutor = { ok: true, resultado: "oculto (con su autor)" };
     const menu = menuDe(u);
-    if (!menu) return { ok: false, error: "no encuentro el menú ⋮ del comentario" };
+    if (!menu) return autorYaOculto ? conSuAutor : { ok: false, error: "no encuentro el menú ⋮ del comentario" };
+    await cerrarMenus();
     realClick(menu);
     const item = await waitFor(opcionOcultar, { timeout: 3000, interval: 100 });
-    if (!item) { cerrarMenus(); return { ok: false, error: "el menú no tiene «Ocultar del canal»" }; }
-    if (!sigueIgual(u)) { cerrarMenus(); return { ok: false, reintentar: true, error: "el comentario ha cambiado de sitio con el menú abierto" }; }
+    if (!item) {
+      const abierto = menusAbiertos().length > 0;
+      await cerrarMenus();
+      if (autorYaOculto) return conSuAutor;
+      return { ok: false, error: abierto ? "el menú no tiene «Ocultar del canal»" : "el menú ⋮ no se ha abierto" };
+    }
+    if (!sigueIgual(u)) { await cerrarMenus(); return { ok: false, reintentar: true, error: "el comentario ha cambiado de sitio con el menú abierto" }; }
     realClick(item);
-    const conf = await waitFor(botonConfirmar, { timeout: 1500, interval: 100 });
+    const conf = await waitFor(botonConfirmar, { timeout: 1000, interval: 100 });
     if (conf) realClick(conf);
-    await sleep(300);
-    return { ok: true, confirmado: Boolean(conf) };
+    return (await haQuedadoOculto(u)) ? { ok: true, resultado: "oculto" }
+      : { ok: false, error: "Studio no confirma que esté oculto" };
+  }
+
+  const AVISO_OCULTO_RE = /(?:usuario|espectador|user|usuari)[^.]{0,40}(?:ocultad|oculto|hidden|amagat)|(?:se ha ocultado|has ocultado|hidden from)/i;
+  async function haQuedadoOculto(u) {
+    const senal = await waitFor(() => {
+      if (!sigueIgual(u)) return "ya no está";
+      const aviso = [...document.querySelectorAll("tp-yt-paper-toast, ytcp-toast, ytcp-toast-manager, yt-notification-action-renderer, [role='alert'], [role='status']")]
+        .find((x) => !esNuestro(x) && isVisible(x) && AVISO_OCULTO_RE.test(txt(x)));
+      return aviso ? "aviso de Studio" : null;
+    }, { timeout: 1000, interval: 100 });
+    if (senal) return true;
+    // Ultima comprobacion: a quien ya esta oculto el menu no le ofrece «Ocultar del canal».
+    const menu = menuDe(u);
+    if (!menu) return true;
+    await cerrarMenus();
+    realClick(menu);
+    const abierto = await waitFor(() => menusAbiertos().length || null, { timeout: 2500, interval: 100 });
+    await sleep(150);
+    const sigue = Boolean(opcionOcultar());
+    await cerrarMenus();
+    return Boolean(abierto) && !sigue;
   }
 
   // La marca va atada al TEXTO del comentario: si Studio mete otro comentario en esa caja, quitarMarcasMovidas() la borra.
@@ -2069,45 +2406,101 @@
         se recuerda (yraMarcas) y cualquier comentario que lo nombre se oculta
         aunque no diga «explotar». Claude devuelve la marca promocionada.
      Un comentario que no se ha podido ocultar se reintenta en la pasada
-     siguiente (como mucho 3 veces por pagina abierta). */
+     siguiente (como mucho 3 veces al dia, v2.11.0). */
   const MARCAS_INICIALES = ["qevorum", "bitensity"];
   const MAX_GUARDADOS = 4000;
+  const MARCAS_V = 2; // las marcas aprendidas antes de la 2.11.0 salian tambien de enjambres falsos: se parte de cero
+  const DIA_MS = 86400000;
+  const CADUCA_OK_MS = 14 * DIA_MS;
+  const ALMACEN_VACIO = () => ({ yraVeredictos: {}, yraOcultados: [], yraMarcas: [], yraMarcasV: 0, yraIntentos: {},
+    yraPendientesOcultar: {}, yraOcultadosHoy: { dia: "", n: 0 } });
 
-  function leerAlmacen() {
-    return new Promise((resolve) => {
-      const vacio = { yraVeredictos: {}, yraOcultados: [], yraMarcas: [] };
-      try { chrome.storage.local.get(vacio, (v) => resolve({ ...vacio, ...(v || {}) })); } catch { resolve(vacio); }
-    });
+  function hoyLocal(d = new Date()) {
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
+
+  async function leerAlmacen() {
+    const alm = await leerLocal(ALMACEN_VACIO());
+    const ahora = Date.now();
+    if (alm.yraMarcasV !== MARCAS_V) {
+      guardarLocal({ yraMarcasAntes: alm.yraMarcas }); // copia, por si hiciera falta mirar que habia
+      alm.yraMarcas = [];
+      alm.yraMarcasV = MARCAS_V;
+    }
+    alm.yraMarcas = [...new Set([...MARCAS_INICIALES, ...alm.yraMarcas.filter(marcaValida)])];
+    // Un «ok» de Claude caduca a los 14 dias: si se equivoco, se vuelve a mirar.
+    for (const [k, v] of Object.entries(alm.yraVeredictos)) {
+      if (!v.d) v.d = ahora;
+      else if (!TIPOS_LIMPIEZA[v.t] && ahora - v.d > CADUCA_OK_MS) delete alm.yraVeredictos[k];
+    }
+    for (const [k, v] of Object.entries(alm.yraPendientesOcultar)) if (ahora - Date.parse(v.fecha) > CADUCA_OK_MS) delete alm.yraPendientesOcultar[k];
+    if (alm.yraOcultadosHoy?.dia !== hoyLocal()) alm.yraOcultadosHoy = { dia: hoyLocal(), n: 0 };
+    return alm;
   }
 
   function guardarAlmacen(alm) {
-    const claves = Object.keys(alm.yraVeredictos);
-    if (claves.length > MAX_GUARDADOS) for (const k of claves.slice(0, claves.length - MAX_GUARDADOS)) delete alm.yraVeredictos[k];
+    const podar = (o, max) => {
+      const claves = Object.keys(o);
+      if (claves.length > max) for (const k of claves.slice(0, claves.length - max)) delete o[k];
+    };
+    podar(alm.yraVeredictos, MAX_GUARDADOS);
+    podar(alm.yraIntentos, 500);
+    podar(alm.yraPendientesOcultar, 200);
+    guardarLocal({ yraVeredictos: alm.yraVeredictos, yraOcultados: alm.yraOcultados.slice(-MAX_GUARDADOS), yraMarcas: alm.yraMarcas.slice(-300),
+      yraMarcasV: alm.yraMarcasV, yraIntentos: alm.yraIntentos, yraPendientesOcultar: alm.yraPendientesOcultar, yraOcultadosHoy: alm.yraOcultadosHoy });
+  }
+
+  function intentosHoy(alm, clave) {
+    const i = alm.yraIntentos[clave];
+    return i && i.dia === hoyLocal() ? i.n : 0;
+  }
+
+  /* Indicador discreto abajo a la izquierda (decision de Sergi del 22/12/2026: «Arreglar y avisar»). Lo lee tambien la
+     ronda (skill responder-comentarios): data-pendientes = marcados que siguen a la vista; data-saltados = sin contestar. */
+  async function pintarEstado() {
     try {
-      chrome.storage.local.set({ yraVeredictos: alm.yraVeredictos, yraOcultados: alm.yraOcultados.slice(-MAX_GUARDADOS),
-        yraMarcas: alm.yraMarcas.slice(-300) });
-    } catch { /* sin storage: queda en memoria */ }
+      const { yraOcultadosHoy: h, yraPendientesOcultar: pend } = await leerLocal({ yraOcultadosHoy: { dia: "", n: 0 }, yraPendientesOcultar: {} });
+      if (!state.active) return;
+      const pendientes = Object.values(pend || {});
+      const saltados = Object.values(state.saltados).filter((s) => hoyLocal(new Date(s.fecha)) === hoyLocal());
+      let el = document.getElementById("yra2-estado");
+      if (!el) { el = document.createElement("div"); el.id = "yra2-estado"; document.body.appendChild(el); }
+      const texto = `Limpieza: ${h?.dia === hoyLocal() ? h.n : 0} ocultados hoy · ${pendientes.length} marcados siguen visibles · ${saltados.length} no respondidos`;
+      if (el.textContent !== texto) el.textContent = texto;
+      el.title = [...pendientes.map((x) => `Sigue visible: ${x.autor} (${x.tipo}) «${x.texto}»`),
+        ...saltados.map((x) => `No respondido: ${x.autor} «${x.texto}» (${x.motivo})`)].join("\n");
+      el.setAttribute("data-pendientes", JSON.stringify(pendientes));
+      el.setAttribute("data-saltados", JSON.stringify(saltados));
+    } catch (e) { warn("indicador:", e.message); }
   }
 
   function escaparRe(t) {
     return String(t).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   }
 
+  const reMarca = new Map();
   function marcaNombrada(texto, marcas) {
     const t = String(texto || "");
-    return marcas.find((m) => m && rx(escaparRe(m)).test(t)) || null;
+    return marcas.find((m) => {
+      if (!m) return false;
+      if (!reMarca.has(m)) reMarca.set(m, rx(escaparRe(m)));
+      return reMarca.get(m).test(t);
+    }) || null;
   }
 
   function anadirMarca(alm, marca) {
     const m = String(marca || "").trim().toLowerCase();
-    if (m.length < 3 || m.length > 30 || ACTIVOS_CONOCIDOS.test(m) || alm.yraMarcas.includes(m)) return false;
+    if (!marcaValida(m) || alm.yraMarcas.includes(m)) return false;
     alm.yraMarcas.push(m);
     return true;
   }
 
   // Sergi no esta escribiendo ni revisando nada: se pueden abrir menus de Studio sin molestar.
   function puedeLimpiarSolo() {
-    if (state.busy || state.limpiando) return false;
+    return !state.busy && !state.limpiando && sergiNoEscribe();
+  }
+
+  function sergiNoEscribe() {
     if (document.querySelector(".yra2-panel, .yra2-countdown")) return false;
     if (visibleFields().some((f) => fieldText(f).trim())) return false;
     const a = document.activeElement;
@@ -2118,14 +2511,12 @@
   async function limpiezaAutomatica() {
     if (!state.active || state.limpiando || state.cfg?.limpieza === false) return;
     state.limpiando = true;
-    state.intentosOcultar = state.intentosOcultar || new Map();
     try {
       const alm = await leerAlmacen();
-      for (const m of MARCAS_INICIALES) if (!alm.yraMarcas.includes(m)) alm.yraMarcas.push(m);
       const ocultados = new Set(alm.yraOcultados);
       const todas = scamUnits().filter((u) => u.texto && !esPropio(u.autor));
       const candidatos = todas.filter((u) => !ocultados.has(claveComentario(u)) && !u.unit.classList.contains(OCULTO)
-        && (state.intentosOcultar.get(claveComentario(u)) || 0) < 3);
+        && intentosHoy(alm, claveComentario(u)) < 3);
       if (!candidatos.length) return;
 
       // 1. Reglas, sobre TODOS los candidatos, en cada pasada.
@@ -2139,12 +2530,6 @@
       for (const u of candidatos) {
         const m = regla(u);
         if (m) veredicto.set(u.id, { tipo: "estafa", motivo: m });
-      }
-      const idsCand = new Set(candidatos.map((u) => u.id));
-      for (const [id, motivo] of scamEnjambre(todas)) {
-        if (idsCand.has(id) && !veredicto.has(id)) veredicto.set(id, { tipo: "estafa", motivo });
-        const n = /citan a «(.+)»/.exec(motivo);
-        if (n) anadirMarca(alm, n[1]);
       }
 
       // 2. Lo que ya vio Claude (veredicto guardado), sin volver a preguntar.
@@ -2168,53 +2553,81 @@
         for (const u of lote) {
           const v = porId.get(u.id);
           if (!v) continue;
-          alm.yraVeredictos[claveComentario(u)] = { t: v.tipo || "ok", m: String(v.motivo || "").slice(0, 120), v: CRITERIO };
+          alm.yraVeredictos[claveComentario(u)] = { t: v.tipo || "ok", m: String(v.motivo || "").slice(0, 120), v: CRITERIO, d: Date.now() };
           if (TIPOS_LIMPIEZA[v.tipo]) {
             veredicto.set(u.id, { tipo: v.tipo, motivo: String(v.motivo || "lo detecta Claude") });
-            if (v.tipo === "estafa" && v.marca) anadirMarca(alm, v.marca);
+            // La marca que da Claude solo vale si el comentario la nombra de verdad.
+            if (v.tipo === "estafa" && v.marca && marcaNombrada(u.texto, [String(v.marca).trim().toLowerCase()])) anadirMarca(alm, v.marca);
           }
         }
       }
-      if (fallo) log("Limpieza: Claude no ha podido revisar los dudosos (se reintenta la próxima vez):", fallo);
-      // Una marca aprendida en esta pasada caza tambien a los demas comentarios que la nombran.
+      if (fallo) {
+        log("Limpieza: Claude no ha podido revisar los dudosos (se reintenta la próxima vez):", fallo);
+        if (Date.now() - (state.avisoClasificar || 0) > 600000) {
+          state.avisoClasificar = Date.now();
+          toast(`La limpieza no ha podido revisar ${dudosos.length} comentarios (${fallo}). Lo reintenta sola.`, "warn");
+        }
+      }
+
+      // 4. Enjambre: solo con una señal de estafa dentro del grupo. 5. Una marca aprendida caza a los demas que la nombran.
+      const conSenal = new Set([...veredicto].filter(([, v]) => v.tipo === "estafa").map(([id]) => id));
+      const idsCand = new Set(candidatos.map((u) => u.id));
+      const { ids, nombres } = scamEnjambre(todas, conSenal);
+      for (const [id, motivo] of ids) if (idsCand.has(id) && !veredicto.has(id)) veredicto.set(id, { tipo: "estafa", motivo });
+      for (const n of nombres) anadirMarca(alm, n);
       for (const u of candidatos) {
         if (veredicto.has(u.id)) continue;
         const marca = marcaNombrada(u.texto, alm.yraMarcas);
         if (marca) veredicto.set(u.id, { tipo: "estafa", motivo: `nombra «${marca}», un token de un enjambre de estafa` });
       }
+      guardarAlmacen(alm); // los veredictos se guardan ya: si Studio se recarga a media limpieza no se pagan otra vez
 
-      const hits = candidatos.filter((u) => veredicto.has(u.id));
-      if (hits.length && state.busy) { log("Limpieza aplazada: hay una respuesta en curso"); guardarAlmacen(alm); return; }
+      // De abajo arriba: al ocultar a quien abre un hilo, Studio quita el menu de las respuestas que cuelgan de el (76 «no
+      // encuentro el menú ⋮» en la auditoria).
+      const hits = candidatos.filter((u) => veredicto.has(u.id)).reverse();
       const hechos = { estafa: 0, hate: 0, negativo: 0 };
       if (hits.length) {
+        if (state.busy || state.enCola || !sergiNoEscribe()) { log("Limpieza aplazada: hay una respuesta en curso"); return; }
         state.busy = true;
+        state.ocultando = true;
+        const autoresOcultos = new Set();
         try {
           await esperarCalma();
           for (const h of hits) {
+            if (state.enCola || !sergiNoEscribe()) { log("Limpieza: se aparta, sigue en la próxima pasada"); break; }
             const v = veredicto.get(h.id);
             await esperarCalma(400, 3000);
             const u = resolverActual(h);
             if (!u) { log("Limpieza: ya no veo el comentario, se reintenta", h.autor); continue; }
-            const r = await ocultarDelCanal(u);
+            const r = await ocultarDelCanal(u, autoresOcultos.has(u.autor));
             if (r.reintentar) { log("Limpieza:", r.error, "· se reintenta", h.autor); continue; }
             const k = claveComentario(u);
+            const ficha = { autor: u.autor, texto: norm(u.texto).slice(0, 160), tipo: v.tipo, motivo: v.motivo, fecha: new Date().toISOString() };
             if (r.ok) {
               hechos[v.tipo]++;
-              ocultados.add(k);
+              autoresOcultos.add(u.autor);
               alm.yraOcultados.push(k);
+              alm.yraOcultadosHoy.n++;
+              delete alm.yraPendientesOcultar[k];
+              delete alm.yraIntentos[k];
               marcar(u, OCULTO, `🧹 Oculto del canal · ${v.tipo}: ${v.motivo}`);
+              guardarOcultado(u, v, r.resultado);
             } else {
-              state.intentosOcultar.set(k, (state.intentosOcultar.get(k) || 0) + 1);
+              const avisado = alm.yraIntentos[k]?.avisado;
+              alm.yraIntentos[k] = { dia: hoyLocal(), n: intentosHoy(alm, k) + 1, avisado: true };
+              alm.yraPendientesOcultar[k] = { ...ficha, fecha: alm.yraPendientesOcultar[k]?.fecha || ficha.fecha };
               marcar(u, SCAM_HIT, `🚫 ${v.tipo}: ${v.motivo} · no lo he podido ocultar (${r.error}); lo reintento`);
               warn("Limpieza:", r.error, u.autor);
+              if (!avisado) guardarOcultado(u, v, `error: ${r.error}`); // una fila por comentario, no una por intento
             }
-            guardarOcultado(u, v, r.ok ? "oculto" : `error: ${r.error}`);
+            guardarAlmacen(alm); // tras cada uno: una recarga a medias no repite el trabajo
           }
         } finally {
+          state.ocultando = false;
           releaseBusy();
+          pintarEstado();
         }
       }
-      guardarAlmacen(alm);
       const total = hechos.estafa + hechos.hate + hechos.negativo;
       log("Limpieza", { mirados: candidatos.length, aClaude: dudosos.length, estafa: hechos.estafa, hate: hechos.hate, negativo: hechos.negativo,
         marcas: alm.yraMarcas.join(", "), fallo });
@@ -2261,15 +2674,16 @@
   // comentario del hilo que esta ANTES del campo en el documento (vale para
   // responder al principal y para responder a una respuesta).
   function comentarioDeCaja(field) {
-    const row = findThreadRoot(field);
+    const row = unidadDe(field);
     const textos = [...row.querySelectorAll("#content-text, [id='content-text']")]
       .filter((el) => !esNuestro(el) && (el.compareDocumentPosition(field) & Node.DOCUMENT_POSITION_FOLLOWING));
     const el = textos[textos.length - 1];
-    if (!el) return { row, texto: extractCommentText(row) || "", autor: autorDeFila(row) };
+    const id = getCommentId(row) || "";
+    if (!el) return { row, id, texto: extractCommentText(row) || "", autor: autorDeFila(row) };
     let unit = el;
     while (unit.parentElement && unit.parentElement !== row &&
            ![...unit.parentElement.querySelectorAll("#content-text, [id='content-text']")].some((x) => x !== el)) unit = unit.parentElement;
-    return { row, texto: textWithEmoji(el) || txt(el), autor: autorDeFila(unit) };
+    return { row, id, texto: textWithEmoji(el) || txt(el), autor: autorDeFila(unit) || autorDeFila(row) };
   }
 
   // Clic en el boton de ENVIAR de una caja de Studio con texto, que no ha
@@ -2282,7 +2696,7 @@
     for (const field of visibleFields()) {
       const texto = fieldText(field).trim();
       if (!texto) continue;
-      const sub = findSubmitButton(field, null, findThreadRoot(field));
+      const sub = findSubmitButton(field, null, unidadDe(field));
       if (!sub || !(sub === t || sub.contains(t) || t.contains(sub))) continue;
       const ctx = comentarioDeCaja(field);
       const ia = state.textoIA && state.textoIA.field === field ? state.textoIA.texto : "";
@@ -2294,7 +2708,7 @@
         if (!enviado && n < 40) return;
         clearInterval(timer);
         if (!enviado) { log("Respuesta a mano: no se ha confirmado el envio, no se guarda"); return; }
-        guardarRespuesta({ comentario: ctx.texto, autor: ctx.autor, video_id: info.videoId, video_titulo: info.title,
+        guardarRespuesta({ comentario: ctx.texto, autor: ctx.autor, respondido_a: ctx.id, video_id: info.videoId, video_titulo: info.title,
           respuesta_ia: ia, respuesta_final: texto, tipo: ia && norm(ia) !== norm(texto) ? "editada" : ia ? "ia" : "a_mano" });
         if (ia) state.textoIA = null;
       }, 250);

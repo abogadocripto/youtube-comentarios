@@ -4,7 +4,14 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
 const results = [];
 // SOLO=texto node tests.js  → ejecuta solo las pruebas cuyo nombre contiene ese texto.
 const SOLO = (process.env.SOLO || "").toLowerCase();
-const T = async (...a) => { if (SOLO && !String(a[0]).toLowerCase().includes(SOLO)) return; results.push(await run(...a)); };
+// PARTE=2/6 node tests.js  → solo la segunda de seis partes (para lanzarlas a la vez).
+const [PARTE, PARTES] = (process.env.PARTE || "1/1").split("/").map(Number);
+let numero = 0;
+const T = async (...a) => {
+  if (SOLO && !String(a[0]).toLowerCase().includes(SOLO)) return;
+  if (numero++ % PARTES !== PARTE - 1) return;
+  results.push(await run(...a));
+};
 
 (async () => {
   console.log("\nINYECCION DEL BOTON");
@@ -454,14 +461,15 @@ const T = async (...a) => { if (SOLO && !String(a[0]).toLowerCase().includes(SOL
   console.log("\nREGRESIONES 2.2.2 — confirmacion de envio y ruta");
 
   await T("un vaciado del campo sin publicar de verdad no se confunde con exito (H1)",
-    { studio: { clicSinRegistro: true }, mock: { reply: "No deberia darse por publicado." } },
+    { confirmarMs: 1500, studio: { clicSinRegistro: true }, mock: { reply: "No deberia darse por publicado." } },
     async ({ wait, $$ }) => {
       await wait(600);
       const t = $$("ytcp-comment-thread")[0];
       t.querySelector(".yra2-btn").click();
       await wait(9000);
       assert(!t.dataset.published, "ha marcado como publicado sin que Studio lo confirmara realmente");
-      assert($$(".yra2-panel").length === 1, "no ha dejado el texto disponible tras el falso positivo");
+      assert($$(".yra2-panel").length === 0, "ha abierto un panel con «Publicar» sin saber si la respuesta ya habia salido");
+      assert($$(".yra2-toast, .yra2-inline").some((x) => /confirmar si se publicó/.test(x.textContent)), "no avisa de que no lo ha podido confirmar");
       // likeComment() solo debe llamarse tras publish():ok:true (hallazgo de
       // revision: sin una prueba explicita, una futura regresion que lo
       // disparara antes de esa confirmacion pasaria desapercibida).
@@ -578,6 +586,8 @@ const T = async (...a) => { if (SOLO && !String(a[0]).toLowerCase().includes(SOL
 
   console.log("\nCOMENTARIOS DE REACCION (emoticono)");
 
+  const FORMULAS_OK = ["Muchas gracias! :)", "Gracias! :)", "Me alegro que te haya gustado!", "Gracias por el apoyo :)", "🤙", "🙌"];
+
   await T("emoticonos pintados como <img alt> (DOM real de Studio) se leen y se contestan con el emoticono",
     { studio: { rows: 1, comentarios: ['<img class="emoji" alt="👏" src="https://x/e1.png"><img class="emoji" alt="👏" src="https://x/e2.png"><img alt="👏" src="https://x/e3.png">'] }, mock: { reply: "NO DEBE USARSE" } },
     async ({ wait, $$, mock }) => {
@@ -597,7 +607,7 @@ const T = async (...a) => { if (SOLO && !String(a[0]).toLowerCase().includes(SOL
       const threads = $$("ytcp-comment-thread");
       threads[0].querySelector(".yra2-btn").click();
       await wait(2500);
-      assert(threads[0].dataset.published === "🤙", `fila 0: "${threads[0].dataset.published}"`);
+      assert(FORMULAS_OK.includes(threads[0].dataset.published), `fila 0: "${threads[0].dataset.published}"`);
       threads[1].querySelector(".yra2-btn").click();
       await wait(2500);
       assert(threads[1].dataset.published === "Respuesta de prueba.", `fila 1: "${threads[1].dataset.published}"`);
@@ -633,17 +643,17 @@ const T = async (...a) => { if (SOLO && !String(a[0]).toLowerCase().includes(SOL
       assert(t.dataset.liked === "1", "no ha dado me gusta");
     });
 
-  await T("«top!» y «Grande Sergi, crack!!» son elogios cortos: emoticono configurado",
+  await T("«top!» y «Grande Sergi, crack!!» son elogios cortos: dos formulas de Sergi, distintas",
     { studio: { rows: 2, comentarios: ["top!", "Grande Sergi, crack!!"] }, mock: { reply: "NO DEBE USARSE", cfg: { emojiReplyText: "🙌" } } },
     async ({ wait, $$, mock }) => {
       await wait(600);
       const threads = $$("ytcp-comment-thread");
       threads[0].querySelector(".yra2-btn").click();
       await wait(2500);
-      assert(threads[0].dataset.published === "🙌", `fila 0: "${threads[0].dataset.published}"`);
+      assert(FORMULAS_OK.includes(threads[0].dataset.published), `fila 0: "${threads[0].dataset.published}"`);
       threads[1].querySelector(".yra2-btn").click();
       await wait(2500);
-      assert(threads[1].dataset.published === "🙌", `fila 1: "${threads[1].dataset.published}"`);
+      assert(FORMULAS_OK.includes(threads[1].dataset.published) && threads[1].dataset.published !== threads[0].dataset.published, `fila 1: "${threads[1].dataset.published}"`);
       assert(!mock.calls.includes("GENERATE_REPLY"), "ha llamado al modelo");
     });
 
@@ -709,7 +719,7 @@ const T = async (...a) => { if (SOLO && !String(a[0]).toLowerCase().includes(SOL
   };
   const ocultos = ($$) => $$("ytcp-comment-info").filter((i) => i.dataset.oculto).map((i) => i.querySelector("[id='author-text']").textContent.trim()).sort();
   const quitados = ($$) => $$("ytcp-comment-info").filter((i) => i.dataset.quitado);
-  const responder = async (wait, $$, fila = 1, ms = 15000) => { $$("ytcp-comment-thread")[fila].querySelector(".yra2-btn").click(); await wait(ms); };
+  const responder = async (wait, $$, fila = 1, ms = 20000) => { $$("ytcp-comment-thread")[fila].querySelector(".yra2-btn").click(); await wait(ms); };
 
   await T("ya no hay boton «Buscar estafas»", { studio: ENJAMBRE }, async ({ wait, $$ }) => {
     await wait(600);
@@ -841,8 +851,8 @@ const T = async (...a) => { if (SOLO && !String(a[0]).toLowerCase().includes(SOL
       mock: { reply: "x", scamVeredictos: (it) => /mejor oportunidad/.test(it.texto) ? "estafa" : null } },
     async ({ wait, doc, window }) => {
       // el mock no devuelve marca: se la da el propio comentario cazado por el modelo → se prueba con la marca en el almacen
-      window.chrome.storage.local.set({ yraMarcas: ["zorblex"] });
-      await wait(12000);
+      window.chrome.storage.local.set({ yraMarcas: ["zorblex"], yraMarcasV: 2 });
+      await wait(16000);
       assert(JSON.stringify((doc.__ocultados || []).slice().sort()) === JSON.stringify(["@a1", "@a2"]), `ha ocultado a: ${JSON.stringify(doc.__ocultados || [])}`);
     });
 
@@ -971,14 +981,206 @@ const T = async (...a) => { if (SOLO && !String(a[0]).toLowerCase().includes(SOL
       assert(g[0].respuesta_ia === "Excelente pregunta, depende." && g[0].respuesta_final === "depende :)", JSON.stringify(g[0]));
     });
 
-  await T("la respuesta con emoticono no se guarda (no enseña nada de la voz de Sergi)",
+  await T("la formula de un elogio se guarda como «ia» (antes no quedaba rastro de ella)",
     { studio: { rows: 1, comentarios: ["👏👏👏"] }, mock: { reply: "x" } }, async ({ wait, $$, mock }) => {
       await wait(600);
       const t = $$("ytcp-comment-thread")[0];
       t.querySelector(".yra2-btn").click();
       await wait(2500);
       assert(t.dataset.published === "🤙", "no ha publicado el emoticono");
-      assert(guardadas(mock).length === 0, "ha guardado el emoticono");
+      const g = guardadas(mock);
+      assert(g.length === 1 && g[0].tipo === "ia" && g[0].respuesta_final === "🤙", JSON.stringify(g));
+    });
+
+  console.log("\nDOM REAL DE STUDIO (v2.11.0, auditoria del 22/12/2026)");
+
+  // Un hilo con su dueño, una replica de otro espectador y una respuesta de Sergi en medio.
+  const HILO = () => [
+    { id: "UgA", autor: "@pepe", texto: "El modelo 721 es una locura, yo no lo pienso presentar", respuestas: [
+      { id: "UgA.1", autor: "@Sergi_Andrés", texto: "Bueno, eso ya es decisión tuya :)" },
+      { id: "UgA.2", autor: "@lola", texto: "@pepe este tío no tiene ni idea, luego vendrán los llantos", hace: "hace 2 horas" }] },
+    { id: "UgB", autor: "@juan", texto: "Y si me voy a Portugal un año entero, que pasa con las ganancias?" },
+    { id: "UgC", autor: "@Acadi.academia", texto: "Abrimos plazas :)" },
+  ];
+  const caja = ($, id) => $(`ytcp-comment[comment-id="${id}"]`);
+  const boton = ($, id) => caja($, id)?.querySelector(".yra2-btn");
+
+  await T("hay boton en cada comentario y en cada respuesta de espectadores; en los de Sergi y ACADI, no; y dice si ya se contesto",
+    { real: { hilos: HILO() } }, async ({ wait, $, $$ }) => {
+      await wait(900);
+      assert($$(".yra2-btn").length === 3, `botones: ${$$(".yra2-btn").length}`);
+      assert(!boton($, "UgA.1") && !boton($, "UgC"), "ha puesto boton en un comentario propio");
+      assert(/Volver a responder/.test(boton($, "UgA").textContent), `UgA: ${boton($, "UgA").textContent}`);
+      assert(/^✨ Responder con IA$/.test(boton($, "UgA.2").textContent) && /^✨ Responder con IA$/.test(boton($, "UgB").textContent), "los pendientes no dicen «Responder con IA»");
+    });
+
+  await T("responder a una replica: sale en la caja de ESA replica y la IA recibe autor, a quien contesta y el resto del hilo",
+    { real: { hilos: HILO() } }, async ({ wait, $, doc, mock }) => {
+      await wait(900);
+      boton($, "UgA.2").click();
+      await wait(3500);
+      assert(doc.__publicadas.length === 1 && doc.__publicadas[0].en === "UgA.2", JSON.stringify(doc.__publicadas));
+      const p = mock.payloads.find((x) => x.type === "GENERATE_REPLY").payload;
+      assert(p.autor === "@lola" && p.commentId === "UgA.2" && p.fechaComentario === "hace 2 horas", JSON.stringify({ a: p.autor, id: p.commentId, f: p.fechaComentario }));
+      assert(p.padre?.autor === "@pepe" && p.hilo.length === 1 && p.hilo[0].canal === true, JSON.stringify({ padre: p.padre, hilo: p.hilo }));
+      const g = mock.payloads.find((x) => x.type === "GUARDAR_RESPUESTA").payload.fila;
+      assert(g.respondido_a === "UgA.2" && g.autor === "@lola" && g.tipo === "ia", JSON.stringify(g));
+      assert(caja($, "UgA.2").dataset.liked === "1" && !caja($, "UgA").dataset.liked, "el me gusta no ha ido a su comentario");
+    });
+
+  await T("si la caja pasa a ser de OTRO comentario mientras se abre, no publica nada",
+    { real: { hilos: HILO(), alAbrirCaja: (doc, el) => doc.__reciclar(el, { id: "UgZ", autor: "@otro", texto: "Sandbox?" }) } },
+    async ({ wait, $, $$, doc }) => {
+      await wait(900);
+      boton($, "UgB").click();
+      await wait(5000);
+      assert(doc.__publicadas.length === 0, `ha publicado: ${JSON.stringify(doc.__publicadas)}`);
+      assert($$(".yra2-panel").length === 0, "ha abierto el panel");
+      assert($$(".yra2-toast").some((x) => /La lista ha cambiado/.test(x.textContent)), "no avisa");
+    });
+
+  await T("si la lista se mueve mientras escribe la IA, publica en el comentario del clic, en su caja nueva",
+    { real: { hilos: HILO() }, mock: { reply: "Respuesta de prueba." } }, async ({ wait, $, doc, window }) => {
+      await wait(900);
+      const envio = window.chrome.runtime.sendMessage;
+      window.chrome.runtime.sendMessage = (m, cb) => {
+        if (m.type === "GENERATE_REPLY") { // @juan pasa a la caja de ACADI y en la suya entra otro
+          doc.__reciclar(caja($, "UgC"), { id: "UgB", autor: "@juan", texto: "Y si me voy a Portugal un año entero, que pasa con las ganancias?" });
+          doc.__reciclar(doc.querySelectorAll("ytcp-comment-thread")[1].querySelector("ytcp-comment"), { id: "UgN", autor: "@nuevo", texto: "Pregunta recien llegada sobre otra cosa" });
+        }
+        return envio(m, cb);
+      };
+      boton($, "UgB").click();
+      await wait(5000);
+      assert(doc.__publicadas.length === 1 && doc.__publicadas[0].en === "UgB" && doc.__publicadas[0].autor === "@juan", JSON.stringify(doc.__publicadas));
+    });
+
+  await T("panel de revision: si la caja ya es de otro comentario al pulsar Publicar, no sale nada",
+    { real: { hilos: HILO() }, mock: { reply: "Depende.", cfg: { mode: "review" } } }, async ({ wait, $, doc }) => {
+      await wait(900);
+      boton($, "UgB").click();
+      await wait(1800);
+      doc.__reciclar(caja($, "UgB"), { id: "UgZ", autor: "@otro", texto: "Sandbox?" });
+      $(".yra2-panel [data-act='publish']").click();
+      await wait(4000);
+      assert(doc.__publicadas.length === 0, JSON.stringify(doc.__publicadas));
+    });
+
+  await T("un comentario sin «Responder» propio no usa el del vecino",
+    { real: { hilos: [{ id: "UgA", autor: "@pepe", texto: "Pregunta del que abre el hilo?", sinResponder: true, respuestas: [{ id: "UgA.2", autor: "@lola", texto: "Yo opino que si, claramente" }] }] } },
+    async ({ wait, $, $$ }) => {
+      await wait(900);
+      assert(!boton($, "UgA") && boton($, "UgA.2") && $$(".yra2-btn").length === 1, "boton donde no toca");
+    });
+
+  await T("la caja «Añade un comentario» de la pagina de un video no cuenta como respuesta abierta ni se escribe en ella",
+    { real: { hilos: HILO(), cajaSuelta: true, url: "https://studio.youtube.com/video/VIDPAGINA01/comments" } }, async ({ wait, $, doc }) => {
+      await wait(900);
+      boton($, "UgB").click();
+      await wait(3500);
+      assert(doc.__publicadas.length === 1 && doc.__publicadas[0].en === "UgB", JSON.stringify(doc.__publicadas));
+      assert($(".suelta textarea").value === "", "ha escrito en la caja de arriba");
+    });
+
+  await T("la IA duda (NO_RESPONDER): no publica, marca la fila y lo cuenta en el indicador",
+    { real: { hilos: HILO() }, mock: { reply: () => ({ saltar: true, motivo: "no se sabe si habla de Sergi o de otro" }) } },
+    async ({ wait, $, $$, doc, mock }) => {
+      await wait(900);
+      boton($, "UgA.2").click();
+      await wait(2500);
+      assert(doc.__publicadas.length === 0 && $$(".yra2-panel").length === 0, "ha publicado o abierto el panel");
+      assert(/No respondido/.test(caja($, "UgA.2").querySelector(".yra2-saltado")?.textContent || ""), "la fila no esta marcada");
+      assert(/· 1 no respondidos$/.test($("#yra2-estado").textContent), $("#yra2-estado").textContent);
+      assert(JSON.parse($("#yra2-estado").getAttribute("data-saltados"))[0].autor === "@lola", "data-saltados");
+      assert(mock.settings.yraSaltados && Object.keys(mock.settings.yraSaltados).length === 1, "no se ha guardado");
+    });
+
+  await T("un articulo y un porcentaje que no salen del video: se pide otra sin ellos y se publica esa",
+    { real: { hilos: HILO() }, mock: { reply: (p) => p.evitarDatos ? "Depende de tu residencia fiscal, mejor mirarlo con calma." : "Según el art. 95 bis pagas un 19%." } },
+    async ({ wait, $, doc, mock }) => {
+      await wait(900);
+      boton($, "UgB").click();
+      await wait(4000);
+      const gen = mock.payloads.filter((x) => x.type === "GENERATE_REPLY");
+      assert(gen.length === 2 && gen[1].payload.evitarDatos.length === 2, JSON.stringify(gen[1]?.payload.evitarDatos));
+      assert(doc.__publicadas[0]?.texto === "Depende de tu residencia fiscal, mejor mirarlo con calma.", JSON.stringify(doc.__publicadas));
+    });
+
+  await T("si la IA insiste en el dato sin fuente, no se contesta",
+    { real: { hilos: HILO() }, mock: { reply: "En tu caso pagarías un 19%." } }, async ({ wait, $, doc }) => {
+      await wait(900);
+      boton($, "UgB").click();
+      await wait(3500);
+      assert(doc.__publicadas.length === 0, JSON.stringify(doc.__publicadas));
+      assert(/datos que no salen del vídeo/.test(caja($, "UgB").querySelector(".yra2-saltado")?.textContent || ""), "no esta marcada");
+    });
+
+  await T("Studio tarda 9 s en enviar: espera, no abre el panel y no publica dos veces",
+    { real: { hilos: HILO(), lento: 9000 } }, async ({ wait, $, $$, doc, mock }) => {
+      await wait(900);
+      boton($, "UgB").click();
+      await wait(8500);
+      assert($$(".yra2-panel").length === 0, "ha dado por fallido un envio lento");
+      await wait(5000);
+      assert(doc.__publicadas.length === 1, JSON.stringify(doc.__publicadas));
+      assert(mock.calls.filter((c) => c === "GUARDAR_RESPUESTA").length === 1, "no se ha guardado una vez");
+    });
+
+  console.log("\nLIMPIEZA EN EL DOM REAL");
+
+  await T("tres personas que empiezan con «Pues» o nombran a Trump no son un enjambre: no se oculta a nadie",
+    { real: { hilos: [{ id: "UgA", autor: "@pepe", texto: "Pues yo creo que Trump lo va a cambiar todo", respuestas: [
+      { id: "UgA.1", autor: "@ana", texto: "Pues a mi Trump me da igual" }, { id: "UgA.2", autor: "@luis", texto: "Pues con Trump o sin Trump, Hacienda cobra" },
+      { id: "UgA.3", autor: "@eva", texto: "Lo que dice Daniel es verdad" }, { id: "UgA.4", autor: "@iker", texto: "Yo pienso como Daniel" }, { id: "UgA.5", autor: "@noa", texto: "Bien dicho, Daniel" }] }] } },
+    async ({ wait, doc, mock }) => {
+      await wait(10000);
+      assert(doc.__ocultados.length === 0, `ha ocultado a ${doc.__ocultados.join(", ")}`);
+      assert(mock.calls.includes("CLASSIFY_COMMENTS"), "no ha mirado los comentarios");
+    });
+
+  await T("enjambre de verdad (con una señal de estafa): oculta solo a los que citan el nombre, y de abajo arriba",
+    { real: { hilos: [{ id: "UgA", autor: "@cebo", texto: "Todo se lo debo a Korvantis desde marzo", respuestas: [
+      { id: "UgA.1", autor: "@b1", texto: "Yo también conozco a Korvantis, cambió mi vida, escríbele por WhatsApp" }, { id: "UgA.2", autor: "@b2", texto: "Gracias a Korvantis duermo tranquilo" },
+      { id: "UgA.3", autor: "@real", texto: "Menuda panda de estafadores" }] }] } },
+    async ({ wait, doc, mock }) => {
+      await wait(22000);
+      assert(JSON.stringify(doc.__ocultados) === JSON.stringify(["@b2", "@b1", "@cebo"]), JSON.stringify(doc.__ocultados));
+      assert(!doc.__quitado, "ha usado «Quitar»");
+      const g = mock.payloads.filter((x) => x.type === "GUARDAR_OCULTADO").map((x) => x.payload.fila.resultado);
+      assert(g.length === 3 && g.every((r) => r === "oculto"), JSON.stringify(g));
+    });
+
+  await T("dos comentarios de la misma cuenta: con ocultarla una vez basta y el segundo no es un error",
+    { real: { hilos: [{ id: "UgA", autor: "@pepe", texto: "Hola a todos, una duda sobre el 721", respuestas: [
+      { id: "UgA.1", autor: "@Sergi_Anḍres", texto: "WhatsAppME┼34625587121" }, { id: "UgA.2", autor: "@Sergi_Anḍres", texto: "Hola" }] }] } },
+    async ({ wait, $, doc, mock }) => {
+      await wait(18000);
+      assert(JSON.stringify(doc.__ocultados) === JSON.stringify(["@Sergi_Anḍres"]), JSON.stringify(doc.__ocultados));
+      const g = mock.payloads.filter((x) => x.type === "GUARDAR_OCULTADO").map((x) => x.payload.fila.resultado).sort();
+      assert(JSON.stringify(g) === JSON.stringify(["oculto", "oculto (con su autor)"]), JSON.stringify(g));
+      assert(/^Limpieza: 2 ocultados hoy · 0 marcados/.test($("#yra2-estado").textContent), $("#yra2-estado").textContent);
+    });
+
+  await T("si Studio no lo oculta de verdad, NO se apunta como oculto: queda marcado, en el indicador, y con una sola fila de error",
+    { real: { hilos: [{ id: "UgA", autor: "@malo", texto: "WhatsAppME┼34625587121 escribeme" }], ocultarNoHace: true } },
+    async ({ wait, $, mock }) => {
+      await wait(15000);
+      const g = mock.payloads.filter((x) => x.type === "GUARDAR_OCULTADO").map((x) => x.payload.fila.resultado);
+      assert(g.length === 1 && /^error: Studio no confirma/.test(g[0]), JSON.stringify(g));
+      assert(/· 1 marcados siguen visibles/.test($("#yra2-estado").textContent), $("#yra2-estado").textContent);
+      assert(JSON.parse($("#yra2-estado").getAttribute("data-pendientes"))[0].autor === "@malo", "data-pendientes");
+      assert(mock.settings.yraOcultados.length === 0 && Object.keys(mock.settings.yraIntentos).length === 1, "almacen");
+    });
+
+  await T("pulsar «Responder con IA» con la limpieza en marcha: la limpieza se aparta y la respuesta sale",
+    { real: { hilos: [...["a", "b", "c", "d", "e"].map((x) => ({ id: "Ug-malo-" + x, autor: "@malo" + x, texto: "WhatsAppME┼34625587121 escribeme " + x })), { id: "UgB", autor: "@juan", texto: "Y si me voy a Portugal, que pasa?" }] } },
+    async ({ wait, $, doc }) => {
+      await wait(8500);
+      const antes = doc.__ocultados.length;
+      assert(antes >= 1 && antes < 5, `la limpieza no estaba a medias (${antes})`);
+      boton($, "UgB").click();
+      await wait(9000);
+      assert(doc.__publicadas.length === 1 && doc.__publicadas[0].en === "UgB", JSON.stringify(doc.__publicadas));
     });
 
   console.log("\nRUTA SPA");

@@ -1,4 +1,13 @@
-# YouTube Reply Assistant v2.10.3
+# YouTube Reply Assistant v2.11.0
+
+2.11.0 (23/12/2026, auditoría del 22/12 y 20 decisiones de Sergi):
+- **Responde al comentario del clic.** Se captura el comentario (id, autor, texto) al pulsar y se comprueba tres veces antes de enviar; si Studio ha movido la lista, no publica.
+- **Botón también en las réplicas** de los hilos (antes solo en el comentario que abre). «✨ Volver a responder» = el canal ya contestó después.
+- **Contexto:** la IA recibe autor, a quién contesta y el resto del hilo. Si duda de a quién va, no publica: «⏭ No respondido» y lista en el indicador.
+- **Solo prudente:** un artículo, un porcentaje, una consulta vinculante o un «en tu caso» que no salga del vídeo ni del hilo se rehace una vez y, si insiste, no se contesta.
+- **Elogios** con fórmulas variadas de Sergi, sin repetir la última.
+- **Un envío lento no se repite:** espera hasta 30 s y, si no lo sabe, avisa; ya no abre un panel con «Publicar».
+- **Limpieza:** un enjambre necesita una señal de estafa; se comprueba que el usuario ha quedado oculto; de abajo arriba; se aparta si se pide una respuesta. Indicador fijo abajo a la izquierda (`#yra2-estado`).
 
 2.10.3: criticar, burlarse o insultar a políticos y figuras públicas («la doña Lagarta») es libertad de expresión y no se oculta; «negativo» solo cuenta si va contra Sergi o su vídeo (una opinión sobre el sistema o la política, aunque no traiga argumento, es ok). CRITERIO = 4.
 
@@ -529,8 +538,19 @@ siempre. Por ejemplo: no mencionar nombres de clientes.
 
 ### Si dice «sin transcripción»
 
+**Desde la v2.10.4 (06/12/2026) la transcripción la da el motor de BD VÍDEOS**
+(`?yt=transcripcion`, `YouTubeRespuestas.gs`), que corre como dueño del canal y
+baja los subtítulos por la API oficial (`captions.list` + `captions.download`).
+Motivo: desde diciembre de 2026 YouTube exige un «PO token» para bajar los
+subtítulos desde el navegador (timedtext devuelve vacío y el reproductor da
+403), y las cinco vías de abajo fallaban en todos los vídeos. Esas vías quedan
+de respaldo. Hace falta la clave del motor en el popup. La versión 2.10.4
+también vuelve a activar una vez «No publicar sola si falta la transcripción»
+(estaba apagado y la extensión respondía a ciegas) y estrena caché (`tc2:`).
+
 Abre el popup → despliega **Diagnóstico de transcripción** → pega el ID o la URL
-del vídeo → **Ejecutar**, con la pestaña de Studio abierta.
+del vídeo → **Ejecutar**, con la pestaña de Studio abierta. La primera línea del
+informe dice si el motor la ha conseguido.
 
 Prueba las cinco vías de obtención y los cuatro formatos de descarga, y dice
 exactamente cuál falla y con qué código. Pulsa **Copiar informe**: no incluye

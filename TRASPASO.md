@@ -1650,3 +1650,20 @@ OCULTAR como «negativo»).
 - Lo ya ocultado no vuelve solo: se deshace en Studio → Configuración → Comunidad → Usuarios ocultos.
 
 Prueba: 1 unitaria (el prompt trae los casos y CRITERIO es 4).
+
+## 30. Auditoría del 22/12/2026 y v2.11.0
+
+Fallos encontrados en la 2.10.5 y qué se hizo:
+
+- El botón solo estaba en el comentario que abre el hilo. DOM real (23/12): `ytcp-comment-thread` > `ytcp-comment#comment`
+  + `ytcp-comment-replies#replies` > `ytcp-comment[is-reply]`; cada uno con su `#reply-button`, `#action-menu-button` y
+  `#reply-dialog-container`. La unidad de trabajo es ahora `ytcp-comment` (`unidadDe`).
+- Se publicaba en la fila que ocupara el sitio del comentario al terminar la IA. Ahora manda `objetivoDe`/`esObjetivo`.
+- 13 respuestas con datos falsos y unas 22 dudosas de 267 en diciembre: `datosSinFuente` + `evitarDatos` + `NO_RESPONDER`.
+- 36 espectadores ocultos por enjambres falsos («Pues…»): `scamEnjambre` exige una señal; `marcaValida`; las marcas
+  aprendidas antes se guardan en `yraMarcasAntes` y se parte de cero (`yraMarcasV`).
+- «Oculto» se apuntaba con solo pulsar. Ahora `haQuedadoOculto`. El menú ⋮ es `tp-yt-paper-dialog#action-menu-dialog`.
+- No se sabe todavía qué enseña Studio justo después de ocultar a alguien (por eso hay tres comprobaciones distintas).
+
+Pruebas: `node tests-bg.js` (74) y `PARTE=n/14 node tests.js` para lanzarlas por partes a la vez (92). `buildStudioReal` en
+harness.js reproduce el DOM real.
