@@ -1,4 +1,6 @@
-# YouTube Reply Assistant v2.11.1
+# YouTube Reply Assistant v2.11.2
+
+2.11.2: lo que se defiende en un vídeo se dice con su matiz (vender en pérdidas y recomprar) y sin curiosidades de adorno.
 
 2.11.1: contestar a uno en un hilo no da por contestados a los demás; las respuestas salen sin asteriscos de Markdown.
 
