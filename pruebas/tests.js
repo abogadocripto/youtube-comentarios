@@ -1028,6 +1028,18 @@ const T = async (...a) => {
       assert(caja($, "UgA.2").dataset.liked === "1" && !caja($, "UgA").dataset.liked, "el me gusta no ha ido a su comentario");
     });
 
+  await T("en un hilo con dos pendientes, contestar al primero no da por contestado al segundo; y sale sin asteriscos",
+    { real: { hilos: [{ id: "UgH", autor: "@Acadi.academia", texto: "Es un gran debate!", respuestas: [
+      { id: "UgH.1", autor: "@javier", texto: "Nadie debería tocar los BTC de nadie" }, { id: "UgH.2", autor: "@alex", texto: "Pues yo sí los congelaría todos" }] }] },
+      mock: { reply: "Lo que cuenta es la **venta**, no lo otro" } }, async ({ wait, $, doc }) => {
+      await wait(900);
+      boton($, "UgH.1").click();
+      await wait(6000);
+      assert(doc.__publicadas[0]?.texto === "Lo que cuenta es la venta, no lo otro", JSON.stringify(doc.__publicadas));
+      assert(/Volver a responder/.test(boton($, "UgH.1").textContent), `UgH.1: ${boton($, "UgH.1").textContent}`);
+      assert(boton($, "UgH.2").textContent === "✨ Responder con IA", `UgH.2: ${boton($, "UgH.2").textContent}`);
+    });
+
   await T("si la caja pasa a ser de OTRO comentario mientras se abre, no publica nada",
     { real: { hilos: HILO(), alAbrirCaja: (doc, el) => doc.__reciclar(el, { id: "UgZ", autor: "@otro", texto: "Sandbox?" }) } },
     async ({ wait, $, $$, doc }) => {

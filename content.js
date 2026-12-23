@@ -83,6 +83,7 @@
     busy: false, // cerrojo: un solo flujo simultaneo
     ocultando: false, // el cerrojo lo tiene la limpieza (no una respuesta)
     enCola: false, // un «Responder con IA» espera a que la limpieza suelte el cerrojo
+    destinos: {}, // respuestas publicadas → id del comentario al que contestan (yraDestinos)
     saltados: {}, // comentarios que la IA no ha contestado porque duda (yraSaltados)
     ajenos: new WeakSet(), // botones ya leidos que no son «Responder»
     cfg: { ...DEFAULTS },
@@ -221,7 +222,9 @@
   async function activate() {
     state.active = true;
     state.cfg = await getSettings();
-    state.saltados = (await leerLocal({ yraSaltados: {} })).yraSaltados || {};
+    const guardado = await leerLocal({ yraSaltados: {}, yraDestinos: {} });
+    state.saltados = guardado.yraSaltados || {};
+    state.destinos = guardado.yraDestinos || {};
     log("Activado en", location.pathname);
 
     state.observer = new MutationObserver(() => {
@@ -467,7 +470,21 @@
 
   function yaContestado(row) {
     const lista = comentariosDelHilo(row);
-    return lista.slice(posicionEnHilo(row, lista) + 1).some((c) => c.canal);
+    const yo = posicionEnHilo(row, lista);
+    const id = getCommentId(row);
+    // Studio pone la respuesta al FINAL del hilo, aunque sea para el primero: no cuenta la que se sabe que era para otro
+    // (la publico la extension, o empieza mencionando a otro). v2.11.1, visto en la ronda del 23/12/2026.
+    return lista.slice(yo + 1).some((c) => {
+      if (!c.canal) return false;
+      const destino = state.destinos[claveDestino(id, c.texto)];
+      if (destino) return destino === id;
+      const mencion = (/^[\s\u200b]*(@[^\s,;:]+)/u.exec(c.texto) || [])[1];
+      return !mencion || !lista[yo]?.autor || mencion.startsWith(lista[yo].autor);
+    });
+  }
+
+  function claveDestino(commentId, texto) {
+    return `${String(commentId || "").split(".")[0]}|${norm(texto)}`.slice(0, 200);
   }
 
   function claveDe(autor, texto) {
@@ -507,7 +524,7 @@
     const ficha = (c) => ({ autor: c.autor, texto: c.texto.slice(0, 500), canal: c.canal });
     let padre = null;
     if (yo > 0) {
-      const mencion = (/^\s*(@[^\s,;:]+)/u.exec(o.texto) || [])[1];
+      const mencion = (/^[\s\u200b]*(@[^\s,;:]+)/u.exec(o.texto) || [])[1]; // Studio pone un espacio invisible delante
       const antes = lista.slice(0, yo);
       padre = (mencion && [...antes].reverse().find((c) => c.autor && mencion.startsWith(c.autor))) || lista[0];
     }
@@ -1625,6 +1642,8 @@
     if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("«") && t.endsWith("»"))) {
       t = t.slice(1, -1).trim();
     }
+    // YouTube no pinta Markdown: «**venta**» sale con los asteriscos.
+    t = t.replace(/\*\*([^*\n]+)\*\*/g, "$1").replace(/__([^_\n]+)__/g, "$1").replace(/^#{1,4}\s+/gm, "").replace(/`([^`\n]+)`/g, "$1");
     const issues = [];
     let fatal = false;
 
@@ -2659,6 +2678,12 @@
 
   function guardarRespuesta(fila) {
     if (!fila || !String(fila.respuesta_final || "").trim()) return;
+    if (fila.respondido_a) {
+      state.destinos[claveDestino(fila.respondido_a, fila.respuesta_final)] = fila.respondido_a;
+      const claves = Object.keys(state.destinos);
+      if (claves.length > 500) for (const k of claves.slice(0, claves.length - 500)) delete state.destinos[k];
+      guardarLocal({ yraDestinos: state.destinos });
+    }
     const id = `Y${Date.now()}${Math.floor(Math.random() * 1000)}`;
     send({ type: "GUARDAR_RESPUESTA", payload: { fila: { id, fecha: new Date().toISOString(), fuente: "extension", ...fila } } }, 30000)
       .then((r) => log("Respuesta guardada para aprender", { tipo: fila.tipo, r }))

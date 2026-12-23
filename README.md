@@ -1,4 +1,6 @@
-# YouTube Reply Assistant v2.11.0
+# YouTube Reply Assistant v2.11.1
+
+2.11.1: contestar a uno en un hilo no da por contestados a los demás; las respuestas salen sin asteriscos de Markdown.
 
 2.11.0 (23/12/2026, auditoría del 22/12 y 20 decisiones de Sergi):
 - **Responde al comentario del clic.** Se captura el comentario (id, autor, texto) al pulsar y se comprueba tres veces antes de enviar; si Studio ha movido la lista, no publica.
