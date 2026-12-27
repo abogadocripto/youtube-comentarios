@@ -905,6 +905,36 @@ const T = async (...a) => {
       assert(!preguntados.includes("Abrimos plazas :)"), "ha preguntado a Claude por el comentario de ACADI");
     });
 
+  // 27/12/2026, caso real de @noniná2: Sergi le habia contestado y la limpieza lo oculto por pedir WhatsApp.
+  const PIDE = "Quiero recuperar mis fondos, ¿cómo contacto contigo? Por WhatsApp mejor";
+  await T("quien ya habla con Sergi en el hilo puede pedirle contacto; sin respuesta de Sergi, con telefono o suplantandole, no",
+    { studio: { rows: 4, campoTextarea: true, autores: ["@nonina", "@nuevo", "@contel", "@lola"],
+      comentarios: ["¿Cómo podría recuperar un monto perdido?", PIDE, "Hola Sergi, una duda", "Hola a todos"],
+      respuestas: { 0: [["@Sergi_Andrés", "Cuéntame un poco"], ["@nonina", PIDE]],
+        2: [["@Sergi_Andrés", "Dime"], ["@contel", "Escríbeme al WhatsApp 34625587121"]],
+        3: [["@tercero", "Yo también"], ["@Sergi_Andrés", "@lola buenas"], ["@tercero", PIDE],
+            ["@Sergi_Anḍres", "Hola"], ["@Sergi_Andrés", "Saludos"], ["@Sergi_Anḍres", PIDE]] } },
+      mock: { reply: "x", scamVeredictos: (it) => (/WhatsApp/.test(it.texto) && !it.conversa ? "estafa" : null) } },
+    async ({ wait, doc, mock }) => {
+      for (let i = 0; i < 40 && (doc.__ocultados || []).length < 5; i++) await wait(1000);
+      await wait(3000); // y ni uno mas
+      const quien = (doc.__ocultados || []).slice().sort();
+      assert(JSON.stringify(quien) === JSON.stringify(["@Sergi_Anḍres", "@Sergi_Anḍres", "@contel", "@nuevo", "@tercero"]), `ha ocultado a: ${JSON.stringify(quien)}`);
+      const it = mock.payloads.filter((x) => x.type === "CLASSIFY_COMMENTS").flatMap((x) => x.payload.items);
+      assert(it.some((i) => i.autor === "@nonina" && i.texto === PIDE && i.conversa === true), "no ha avisado a Claude de que ya habla con Sergi");
+      assert(it.filter((i) => i.conversa).length === 1, `marcados: ${it.filter((i) => i.conversa).map((i) => i.autor)}`);
+    });
+
+  await T("un «estafa» guardado antes de que Sergi contestara se vuelve a preguntar",
+    { studio: { rows: 1, campoTextarea: true, autores: ["@nonina"], comentarios: ["Hola"],
+      respuestas: { 0: [["@Sergi_Andrés", "Dime"], ["@nonina", "Wsap si"]] } },
+      mock: { reply: "x", cfg: { yraVeredictos: { "@nonina|Wsap si": { t: "estafa", m: "pide contacto", v: 5, d: Date.now() } } } } },
+    async ({ wait, doc, mock }) => {
+      await wait(12000);
+      assert(!(doc.__ocultados || []).length, `ha ocultado a: ${doc.__ocultados}`);
+      assert(mock.calls.includes("CLASSIFY_COMMENTS"), "no ha vuelto a preguntar");
+    });
+
   await T("con la limpieza apagada en el popup, no revisa ni oculta nada",
     { studio: ENJAMBRE, mock: { reply: "Respuesta de prueba.", cfg: { limpieza: false } } }, async ({ wait, $$, mock }) => {
       await wait(600);

@@ -1,4 +1,6 @@
-# YouTube Reply Assistant v2.11.2
+# YouTube Reply Assistant v2.12.0
+
+2.12.0 (27/12/2026): la limpieza no oculta por pedir contacto (WhatsApp, teléfono) a quien ya tiene una respuesta de Sergi en ese hilo. Caso real: @noniná2. Sigue ocultando a quien deja un teléfono, manda a un «asesor», promociona un token o suplanta a Sergi. CRITERIO = 5.
 
 2.11.2: lo que se defiende en un vídeo se dice con su matiz (vender en pérdidas y recomprar) y sin curiosidades de adorno.
 

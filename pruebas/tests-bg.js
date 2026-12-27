@@ -523,11 +523,11 @@ t("parseScamVerdicts acepta el tipo «negativo» (v2.10.0) y el prompt trae los 
   ok(/NEGATIVO:/.test(src) && /pitido infernal/.test(src) && /"negativo"\|"ok"/.test(src), "el prompt no define NEGATIVO o no pide ese tipo");
 });
 
-t("el prompt deja como OK criticar a politicos y las opiniones sobre el sistema (v2.10.3) y CRITERIO subio a 4", () => {
+t("el prompt deja como OK criticar a politicos y las opiniones sobre el sistema (v2.10.3) y CRITERIO es 5", () => {
   const src = fs.readFileSync("../background.js", "utf8");
   ok(/doña Lagarta/.test(src) && /libertad de expresión/.test(src), "falta el caso de Lagarde como OK");
   ok(/hazte soberano/.test(src) && /CONTRA SERGI/.test(src), "falta que «negativo» sea solo contra Sergi o su vídeo");
-  ok(/const CRITERIO = 4;/.test(fs.readFileSync("../content.js", "utf8")), "CRITERIO no es 4");
+  ok(/const CRITERIO = 5;/.test(fs.readFileSync("../content.js", "utf8")), "CRITERIO no es 5");
 });
 
 t("parseScamVerdicts devuelve la marca promocionada solo en las estafas (v2.8.0)", () => {
@@ -699,6 +699,19 @@ ta("handleGenerate: «NO_RESPONDER: motivo» se convierte en saltar (no se publi
       eq(r.ok, false, "no deberia darse por buena");
       eq(n, 2, "la cortada se reintenta una vez; el rechazo corta los reintentos");
       ok(/rechazado/.test(r.error), "error: " + r.error);
+    }));
+}
+
+{
+  const cuerpos = [];
+  ta("handleClassifyScams marca a quien ya habla con Sergi en el hilo, y solo a ese (v2.12.0)", conEntorno(
+    { apiKey: "sk-ant-test", motorClave: "", model: "claude-sonnet-5-6" },
+    async (url, opts) => { cuerpos.push(JSON.parse(opts.body)); return respuestaApi('[{"id":"u1","tipo":"ok"},{"id":"u2","tipo":"ok"}]'); },
+    async () => {
+      await G.handleClassifyScams({ items: [{ id: "u1", autor: "@a", texto: "Wsap si", conversa: true }, { id: "u2", autor: "@b", texto: "Wsap si", conversa: false }] });
+      const [l1, l2] = cuerpos[0].messages[0].content.split("id=u2");
+      ok(/\[Sergi ya habla con esta persona en este hilo\]/.test(l1) && !/Sergi ya habla/.test(l2), "marca mal puesta");
+      ok(/EXCEPCIÓN: si el comentario lleva la marca \[Sergi ya habla con esta persona en este hilo\]/.test(cuerpos[0].system), "el prompt no explica la marca");
     }));
 }
 

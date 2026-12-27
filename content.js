@@ -470,11 +470,14 @@
 
   function yaContestado(row) {
     const lista = comentariosDelHilo(row);
-    const yo = posicionEnHilo(row, lista);
-    const id = getCommentId(row);
+    return contestadoEntre(lista, posicionEnHilo(row, lista), lista.length, getCommentId(row));
+  }
+
+  // ¿Hay una respuesta de Sergi PARA el comentario `yo` entre el y la posicion `fin` (sin incluirla)?
+  function contestadoEntre(lista, yo, fin, id) {
     // Studio pone la respuesta al FINAL del hilo, aunque sea para el primero: no cuenta la que se sabe que era para otro
     // (la publico la extension, o empieza mencionando a otro). v2.11.1, visto en la ronda del 23/12/2026.
-    return lista.slice(yo + 1).some((c) => {
+    return lista.slice(yo + 1, fin).some((c) => {
       if (!c.canal) return false;
       const destino = state.destinos[claveDestino(id, c.texto)];
       if (destino) return destino === id;
@@ -2083,13 +2086,15 @@
     "YouTube", "Saludos", "Muchas", "Muy", "Buen", "Buenas", "Buenos", "Que", "Qué", "Por", "Para", "Pero", "Como",
     "Cómo", "Hay", "Este", "Esta", "Eso", "Esto", "Gran", "Excelente", "Increíble", "Trezor", "Tangem", "Bit2Me"]);
 
-  function scamReglas(texto) {
+  // `conversa`: Sergi ya le ha contestado en ese hilo (v2.12.0). Preguntarle como contactar no es reclutar a nadie: esa
+  // regla no se le aplica y lo decide Claude. El telefono, el token y el testimonio de un «asesor», si.
+  function scamReglas(texto, conversa = false) {
     const t = String(texto || "");
     const tel = SCAM_TELEFONO.test(t), con = SCAM_CONTACTO.test(t), men = SCAM_MENTOR.test(t), tes = SCAM_TESTIMONIO.test(t);
     if (tel && (con || men || tes)) return "teléfono de contacto de un «asesor»";
     if (SCAM_DIGITOS.test(t) && SCAM_MENSAJERIA.test(t)) return "deja un teléfono de WhatsApp o Telegram";
     if (SCAM_PUMP.test(t) && SCAM_PROYECTO.test(t) && !ACTIVOS_CONOCIDOS.test(t)) return "promociona un token o proyecto desconocido";
-    if (con && (men || tes)) return "pide contactar (WhatsApp/Telegram) con un «asesor»";
+    if (!conversa && con && (men || tes)) return "pide contactar (WhatsApp/Telegram) con un «asesor»";
     if (men && tes && scamNombres(t).size) return "testimonio de ganancias gracias a una persona";
     return null;
   }
@@ -2211,6 +2216,18 @@
       if (t.startsWith("@") && t.length < 60) return t;
     }
     return "";
+  }
+
+  // Sergi ya habla con esta persona en este hilo: un comentario SUYO anterior con una respuesta de Sergi entre medias
+  // (27/12/2026: @noniná2, a quien Sergi habia contestado dos veces, pregunto «cómo poner en contacto contigo? … Wsap si»
+  // y la limpieza lo oculto como estafa; al ocultarlo, YouTube borro el hilo entero). Quien le suplanta nunca cuenta.
+  function conversaConSergi(u) {
+    if (!u.autor || suplantaASergi(u.autor)) return false;
+    const lista = comentariosDelHilo(u.unit);
+    const yo = lista.findIndex((c) => c.unit === u.unit);
+    if (yo < 2) return false;
+    return lista.slice(0, yo).some((c, i) => c.autor === lista[yo].autor
+      && contestadoEntre(lista, i, yo, getCommentId(c.unit)));
   }
 
   function claveComentario(u) {
@@ -2407,7 +2424,8 @@
   // cada vez que cambie SCAM_SYSTEM en background.js.
   // 4 (17/11/2026): criticar o insultar a politicos y figuras publicas es ok; «negativo» solo si va contra Sergi o su
   // video (una opinion sobre el sistema o la politica, aunque no traiga argumento, es ok)
-  const CRITERIO = 4;
+  // 5 (27/12/2026): quien ya habla con Sergi en el hilo puede pedirle contacto (WhatsApp, telefono) sin ser estafa
+  const CRITERIO = 5;
 
   /* ── Limpieza v2.8.0 ─────────────────────────────────────────────────────
      Caso real (02/11/2026): con la 2.7.0 instalada seguian a la vista dos
@@ -2544,7 +2562,13 @@
         if (suplantaASergi(u.autor)) return `suplanta a Sergi (${u.autor})`;
         const marca = marcaNombrada(u.texto, alm.yraMarcas);
         if (marca) return `nombra «${marca}», un token de un enjambre de estafa`;
-        return scamReglas(u.texto);
+        return scamReglas(u.texto, u.conversa);
+      };
+      for (const u of candidatos) u.conversa = conversaConSergi(u);
+      // Un veredicto dado ANTES de que Sergi le contestara no vale: entonces no se sabia que hablaba con el.
+      const yaVisto = (u) => {
+        const g = alm.yraVeredictos[claveComentario(u)];
+        return g && g.v === CRITERIO && (!u.conversa || g.c) ? g : null;
       };
       for (const u of candidatos) {
         const m = regla(u);
@@ -2554,25 +2578,27 @@
       // 2. Lo que ya vio Claude (veredicto guardado), sin volver a preguntar.
       for (const u of candidatos) {
         if (veredicto.has(u.id)) continue;
-        const g = alm.yraVeredictos[claveComentario(u)];
-        if (g && g.v === CRITERIO && TIPOS_LIMPIEZA[g.t]) veredicto.set(u.id, { tipo: g.t, motivo: g.m || "lo detecta Claude" });
+        const g = yaVisto(u);
+        if (g && TIPOS_LIMPIEZA[g.t]) veredicto.set(u.id, { tipo: g.t, motivo: g.m || "lo detecta Claude" });
       }
 
       // 3. Claude, solo para lo que nunca ha visto.
-      const dudosos = candidatos.filter((u) => !veredicto.has(u.id) && alm.yraVeredictos[claveComentario(u)]?.v !== CRITERIO);
+      const dudosos = candidatos.filter((u) => !veredicto.has(u.id) && !yaVisto(u));
       let fallo = "";
       for (let i = 0; i < dudosos.length; i += 40) {
         const lote = dudosos.slice(i, i + 40);
         const res = await send({
           type: "CLASSIFY_COMMENTS",
-          payload: { items: lote.map((u) => ({ id: u.id, autor: u.autor, texto: u.texto.slice(0, 600), padre: u.padre.slice(0, 150) })) },
+          payload: { items: lote.map((u) => ({ id: u.id, autor: u.autor, texto: u.texto.slice(0, 600), padre: u.padre.slice(0, 150),
+            conversa: Boolean(u.conversa) })) },
         }, 120000);
         if (!res?.ok) { fallo = res?.error || "sin respuesta"; break; }
         const porId = new Map((res.items || []).filter(Boolean).map((v) => [v.id, v]));
         for (const u of lote) {
           const v = porId.get(u.id);
           if (!v) continue;
-          alm.yraVeredictos[claveComentario(u)] = { t: v.tipo || "ok", m: String(v.motivo || "").slice(0, 120), v: CRITERIO, d: Date.now() };
+          alm.yraVeredictos[claveComentario(u)] = { t: v.tipo || "ok", m: String(v.motivo || "").slice(0, 120), v: CRITERIO, d: Date.now(),
+            ...(u.conversa ? { c: 1 } : {}) };
           if (TIPOS_LIMPIEZA[v.tipo]) {
             veredicto.set(u.id, { tipo: v.tipo, motivo: String(v.motivo || "lo detecta Claude") });
             // La marca que da Claude solo vale si el comentario la nombra de verdad.
