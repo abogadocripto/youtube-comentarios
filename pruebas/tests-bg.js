@@ -178,6 +178,8 @@ t("el system prompt es estable: no lleva nada del video ni del comentario", () =
   const s = G.buildSystemPrompt("", "", "");
   ok(/Sergi Andr/.test(s), "se ha perdido la persona");
   eq(s, G.buildSystemPrompt("", "", ""), "deberia ser identico entre llamadas (cache de la API)");
+  // Regla dura de Sergi (28/12/2026): un video propuesto se apunta, pero la tienen que pedir muchos.
+  if (!/la tienen que pedir muchos/.test(s) || /siguiente review/.test(s)) throw new Error("falta la regla de quien propone un video");
   ok(!/^Ejemplo \d+/m.test(s), "siguen los 13 ejemplos largos que no eran su voz");
   ok(!/PATRÓN DE RESPUESTA/.test(s) && !/Termina con una pregunta técnica/.test(s), "sigue la plantilla validar-matizar-preguntar");
   ok(!/imita.*muletillas/i.test(s), "sigue pidiendo imitar muletillas");

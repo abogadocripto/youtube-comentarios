@@ -1,4 +1,6 @@
-# YouTube Reply Assistant v2.12.0
+# YouTube Reply Assistant v2.12.1
+
+2.12.1 (28/12/2026): regla dura de Sergi para quien propone un vídeo: la idea es increíble, se apunta, y la tienen que pedir muchos para entrar en planificación. Antes la extensión decía solo «me lo apunto como futuro vídeo».
 
 2.12.0 (27/12/2026): la limpieza no oculta por pedir contacto (WhatsApp, teléfono) a quien ya tiene una respuesta de Sergi en ese hilo. Caso real: @noniná2. Sigue ocultando a quien deja un teléfono, manda a un «asesor», promociona un token o suplanta a Sergi. CRITERIO = 5.
 
